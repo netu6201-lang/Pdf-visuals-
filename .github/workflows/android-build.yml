@@ -24,44 +24,62 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up JDK 17
+      - name: Set up JDK 21
         uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: "17"
+          java-version: "21"
 
       - name: Set up Android SDK
         uses: android-actions/setup-android@v3
 
+      - name: Accept Android SDK licenses & install API 36.1
+        run: |
+          yes | sdkmanager --licenses > /dev/null || true
+          sdkmanager --install "platform-tools" "platforms;android-36" "build-tools;36.0.0" || true
+          sdkmanager --install "platforms;android-36.1" || true
+
       - name: Ensure debug keystore exists for debug signingConfig
         run: |
           if [ ! -f debug.keystore ]; then
-            keytool -genkeypair -v \
-              -keystore debug.keystore \
-              -storepass android \
-              -alias androiddebugkey \
-              -keypass android \
-              -keyalg RSA \
-              -keysize 2048 \
-              -validity 10000 \
-              -dname "CN=Android Debug,O=VisualArchive,C=US"
+            if [ -f debug.keystore.base64 ]; then
+              base64 --decode debug.keystore.base64 > debug.keystore
+            else
+              keytool -genkeypair -v \
+                -keystore debug.keystore \
+                -storepass android \
+                -alias androiddebugkey \
+                -keypass android \
+                -keyalg RSA \
+                -keysize 2048 \
+                -validity 10000 \
+                -dname "CN=Android Debug,O=VisualArchive,C=US"
+            fi
           fi
 
-      - name: Setup Gradle
+      - name: Setup Gradle 9.3.1
         uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "9.3.1"
 
-      - name: Grant execute permission for gradlew
-        run: chmod +x gradlew
+      - name: Select Gradle command (wrapper or system Gradle 9.3.1)
+        run: |
+          if [ -f ./gradlew ] && [ -f ./gradle/wrapper/gradle-wrapper.jar ]; then
+            chmod +x ./gradlew
+            echo "GRADLE_CMD=./gradlew" >> "$GITHUB_ENV"
+          else
+            echo "GRADLE_CMD=gradle" >> "$GITHUB_ENV"
+          fi
 
       - name: Run unit & Robolectric tests
-        run: ./gradlew :app:testDebugUnitTest --stacktrace
+        run: $GRADLE_CMD :app:testDebugUnitTest --stacktrace
 
       - name: Run Android Lint checks
         continue-on-error: true
-        run: ./gradlew :app:lintDebug
+        run: $GRADLE_CMD :app:lintDebug
 
       - name: Build Debug APK
-        run: ./gradlew :app:assembleDebug --stacktrace
+        run: $GRADLE_CMD :app:assembleDebug --stacktrace
 
       - name: Upload Debug APK artifact
         uses: actions/upload-artifact@v4
@@ -71,20 +89,23 @@ jobs:
           if-no-files-found: error
 
       - name: Build Signed Release APK & AAB (when secrets configured)
-        if: ${{ inputs.build_release == true && env.HAS_SIGNING_KEY == 'true' }}
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.build_release == true }}
         env:
-          HAS_SIGNING_KEY: ${{ secrets.KEYSTORE_BASE64 != '' }}
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
           STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
           KEYSTORE_PATH: ${{ github.workspace }}/release-upload-key.jks
         run: |
+          if [ -z "$KEYSTORE_BASE64" ]; then
+            echo "KEYSTORE_BASE64 secret not configured; skipping signed release build."
+            exit 0
+          fi
           echo "$KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE_PATH"
-          ./gradlew :app:assembleRelease :app:bundleRelease --stacktrace
+          $GRADLE_CMD :app:assembleRelease :app:bundleRelease --stacktrace
           rm -f "$KEYSTORE_PATH"
 
       - name: Upload Release artifacts
-        if: ${{ inputs.build_release == true && success() }}
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.build_release == true && success() }}
         uses: actions/upload-artifact@v4
         with:
           name: visual-archive-release-artifacts

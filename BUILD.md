@@ -2,9 +2,9 @@
 
 ## 1. Prerequisites
 
-- **JDK 17** (Temurin recommended)
-- **Android SDK** (Compile SDK 36, Min SDK 24)
-- **Gradle Wrapper** (`./gradlew`, included)
+- **JDK 21** (Eclipse Temurin 21 recommended — required by AGP 9.1.1 & Gradle 9.3.1)
+- **Android SDK** (Compile SDK 36.1, Min SDK 24)
+- **Gradle 9.3.1** (`./gradlew` or system Gradle)
 
 ---
 
@@ -30,11 +30,11 @@ Run Android Lint:
 
 ## 3. Automated Builds via GitHub Actions
 
-Push this project to your GitHub repository named **`visual-archive`** (or connect directly using Google AI Studio's GitHub integration menu).
+Push this project to your GitHub repository (e.g. **`visual-archive`**) using Google AI Studio's GitHub integration menu.
 
 The workflow in `.github/workflows/android-build.yml` runs automatically on every push to `main` and via manual **Actions → Android Build & Test → Run workflow**:
 
-1. Sets up JDK 17 and Android SDK.
+1. Sets up JDK 21 and Android SDK (including API 36.1 and license acceptance).
 2. Runs `./gradlew :app:testDebugUnitTest`.
 3. Runs `./gradlew :app:lintDebug`.
 4. Builds `app-debug.apk` and publishes **`visual-archive-debug-apk`** as a downloadable workflow artifact.
