@@ -1,0 +1,6 @@
+{
+  "name": "Visual Archive",
+  "description": "Personal Android visual PDF reading and knowledge investigation environment powered by a configurable local Termux OpenCode AI bridge.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
