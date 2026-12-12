@@ -35,6 +35,11 @@ class TermuxBridgeProtocolTest {
         assertEquals("Hello ", TermuxBridgeProvider.parseSseLineDelta(openAiLine))
         assertEquals("world", TermuxBridgeProvider.parseSseLineDelta(openCodeLine))
         assertEquals(null, TermuxBridgeProvider.parseSseLineDelta("data: [DONE]"))
+        assertEquals(
+            "opencode timed out",
+            TermuxBridgeProvider.parseSseLineError("""data: {"error":"opencode timed out"}""")
+        )
+        assertEquals(null, TermuxBridgeProvider.parseSseLineError(openCodeLine))
     }
 
     @Test

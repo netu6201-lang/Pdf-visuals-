@@ -270,6 +270,7 @@ class TermuxBridgeProvider(
             "model" to modelId,
             "stream" to stream,
             "temperature" to 0.2,
+            "response_format" to mapOf("type" to "json_object"),
             "messages" to listOf(
                 mapOf("role" to "system", "content" to systemPrompt),
                 mapOf("role" to "user", "content" to userPrompt)
@@ -364,6 +365,14 @@ class TermuxBridgeProvider(
             return (message["content"] as? String)?.takeIf { it.isNotBlank() } ?: rawBody
         }
 
+        fun parseSseLineError(line: String): String? {
+            if (!line.startsWith("data:")) return null
+            val payload = line.removePrefix("data:").trim()
+            if (payload.isEmpty() || payload == "[DONE]") return null
+            val obj = parseJsonMap(payload) ?: return null
+            return (obj["error"] as? String)?.takeIf { it.isNotBlank() }
+        }
+
         fun parseSseLineDelta(line: String): String? {
             if (!line.startsWith("data:")) return null
             val payload = line.removePrefix("data:").trim()
@@ -389,6 +398,9 @@ class TermuxBridgeProvider(
             BufferedReader(InputStreamReader(inputStream, Charsets.UTF_8)).use { reader ->
                 var line: String? = reader.readLine()
                 while (line != null) {
+                    parseSseLineError(line)?.let { streamErr ->
+                        throw IOException("Bridge stream error: $streamErr")
+                    }
                     val delta = parseSseLineDelta(line)
                     if (delta != null) {
                         accumulated.append(delta)
