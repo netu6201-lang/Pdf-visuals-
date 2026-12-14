@@ -7,14 +7,17 @@ import android.graphics.Color
 import android.graphics.pdf.PdfRenderer
 import android.net.Uri
 import android.os.ParcelFileDescriptor
+import android.util.Base64
 import android.util.LruCache
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import java.io.ByteArrayOutputStream
 
 /**
- * Thread-safe Android PdfRenderer session with LRU bitmap caching for smooth vertical reading.
+ * Thread-safe Android PdfRenderer session with LRU bitmap caching and JPEG snapshot export
+ * for C-3PO Vision Queue & 3D Page Space rendering.
  */
 class PdfRenderSession(private val context: Context) {
     private val mutex = Mutex()
@@ -58,15 +61,13 @@ class PdfRenderSession(private val context: Context) {
                 bitmapCache.get(cacheKey)?.let { cached ->
                     if (!cached.isRecycled) return@withContext cached
                 }
-                val activeRenderer = renderer ?: return@withContext null
-                if (pageIndexZeroBased < 0 || pageIndexZeroBased >= activeRenderer.pageCount) {
-                    return@withContext null
-                }
+                val r = renderer ?: return@withLock null
+                if (pageIndexZeroBased < 0 || pageIndexZeroBased >= r.pageCount) return@withLock null
                 runCatching {
-                    activeRenderer.openPage(pageIndexZeroBased).use { page ->
-                        val aspect = page.height.toFloat() / page.width.coerceAtLeast(1).toFloat()
-                        val heightPx = (safeWidth * aspect).toInt().coerceIn(320, 2800)
-                        val bitmap = Bitmap.createBitmap(safeWidth, heightPx, Bitmap.Config.ARGB_8888)
+                    r.openPage(pageIndexZeroBased).use { page ->
+                        val ratio = page.height.toFloat() / page.width.coerceAtLeast(1).toFloat()
+                        val targetHeight = (safeWidth * ratio).toInt().coerceIn(320, 2800)
+                        val bitmap = Bitmap.createBitmap(safeWidth, targetHeight, Bitmap.Config.ARGB_8888)
                         Canvas(bitmap).drawColor(Color.WHITE)
                         page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
                         bitmapCache.put(cacheKey, bitmap)
@@ -75,6 +76,23 @@ class PdfRenderSession(private val context: Context) {
                 }.getOrNull()
             }
         }
+
+    /**
+     * Renders a page as a compact base64 data URI (JPEG) for 3D Page Space texture & C-3PO Vision Queue.
+     */
+    suspend fun renderPageAsBase64Jpeg(
+        pageIndexZeroBased: Int,
+        targetWidthPx: Int = 780,
+        quality: Int = 74
+    ): String? = withContext(Dispatchers.IO) {
+        val bmp = renderPage(pageIndexZeroBased, targetWidthPx) ?: return@withContext null
+        runCatching {
+            val baos = ByteArrayOutputStream()
+            bmp.compress(Bitmap.CompressFormat.JPEG, quality.coerceIn(40, 92), baos)
+            val encoded = Base64.encodeToString(baos.toByteArray(), Base64.NO_WRAP)
+            "data:image/jpeg;base64,$encoded"
+        }.getOrNull()
+    }
 
     suspend fun close() = withContext(Dispatchers.IO) {
         mutex.withLock { closeInternal() }

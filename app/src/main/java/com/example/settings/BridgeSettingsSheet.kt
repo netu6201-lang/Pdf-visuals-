@@ -16,18 +16,20 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.DarkMode
 import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Science
-import androidx.compose.material.icons.filled.Terminal
+import androidx.compose.material.icons.filled.SmartToy
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -113,23 +115,48 @@ fun BridgeSettingsSheet(
                 horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 Icon(
-                    imageVector = Icons.Filled.Terminal,
+                    imageVector = Icons.Filled.SmartToy,
                     contentDescription = null,
                     tint = MaterialTheme.colorScheme.primary
                 )
                 Column {
-                    Text("Termux OpenCode Bridge", style = MaterialTheme.typography.headlineMedium)
+                    Text("C-3PO Archive Bridge", style = MaterialTheme.typography.headlineMedium)
                     Text(
-                        text = "Configure your local Termux HTTP bridge & appearance",
+                        text = "Pure C-3PO MCP Queue for deep 3-page reading comprehension & 3D Page Space",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
             }
 
+            // 1-Tap C-3PO Preset Button
+            FilledTonalButton(
+                onClick = {
+                    endpointUrl = "http://127.0.0.1:8787"
+                    protocol = BridgeProtocol.C3PO_QUEUE
+                    selectedModel = "c3po-deep-vision"
+                    enableStreaming = false
+                    useMockProvider = false
+                    onTestConnection(
+                        settings.copy(
+                            endpointUrl = "http://127.0.0.1:8787",
+                            protocol = BridgeProtocol.C3PO_QUEUE,
+                            selectedModel = "c3po-deep-vision",
+                            enableStreaming = false,
+                            useMockProvider = false
+                        )
+                    )
+                },
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Icon(Icons.Filled.Bolt, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(8.dp))
+                Text("1-Tap Preset: C-3PO Local Queue (127.0.0.1:8787)")
+            }
+
             // Protocol Mode Selector
             Text(
-                text = "BRIDGE PROTOCOL CONTRACT",
+                text = "BACKEND MODE",
                 style = MaterialTheme.typography.labelMedium,
                 color = MaterialTheme.colorScheme.primary
             )
@@ -164,7 +191,7 @@ fun BridgeSettingsSheet(
                     .testTag("bridge_endpoint_input")
             )
 
-            // Auth Token (Encrypted via Android Keystore)
+            // Auth Token (Optional)
             OutlinedTextField(
                 value = authToken,
                 onValueChange = { authToken = it },
@@ -206,23 +233,6 @@ fun BridgeSettingsSheet(
                 )
             }
 
-            // Streaming Toggle
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text("Enable SSE Streaming", style = MaterialTheme.typography.titleSmall)
-                    Text(
-                        text = "Stream live progress tokens when your bridge supports text/event-stream.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-                Switch(checked = enableStreaming, onCheckedChange = { enableStreaming = it })
-            }
-
             // Test Connection & Fetch Models Actions
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -238,7 +248,7 @@ fun BridgeSettingsSheet(
                     if (bridgeUiState.isTesting) {
                         CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
                     } else {
-                        Text("Test Connection")
+                        Text("Test Bridge")
                     }
                 }
                 OutlinedButton(
@@ -286,10 +296,9 @@ fun BridgeSettingsSheet(
                 Text(err, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
             }
 
-            // Dynamic Model Selection (Never hardcoded!)
             if (bridgeUiState.availableModels.isNotEmpty()) {
                 Text(
-                    text = "AVAILABLE BRIDGE MODELS",
+                    text = "AVAILABLE ENGINE PROFILES",
                     style = MaterialTheme.typography.labelMedium,
                     color = MaterialTheme.colorScheme.primary
                 )
@@ -310,8 +319,8 @@ fun BridgeSettingsSheet(
             OutlinedTextField(
                 value = selectedModel,
                 onValueChange = { selectedModel = it },
-                label = { Text("Active Model ID (Fetched from Bridge)") },
-                placeholder = { Text("Tap 'Fetch Models' or enter your OpenCode model ID") },
+                label = { Text("Active Engine ID") },
+                placeholder = { Text("c3po-deep-vision") },
                 singleLine = true,
                 modifier = Modifier
                     .fillMaxWidth()
@@ -343,9 +352,9 @@ fun BridgeSettingsSheet(
                             tint = MaterialTheme.colorScheme.primary
                         )
                         Column {
-                            Text("Mock AI Provider (Dev / Offline Mode)", style = MaterialTheme.typography.titleSmall)
+                            Text("Offline Mock Extractor (Dev Mode)", style = MaterialTheme.typography.titleSmall)
                             Text(
-                                text = "Use local extractive testing engine when Termux bridge is unavailable.",
+                                text = "Local instant heuristic preview when C-3PO bridge is offline.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -417,7 +426,7 @@ fun BridgeSettingsSheet(
                     .fillMaxWidth()
                     .testTag("save_bridge_settings_button")
             ) {
-                Text("Save Bridge Configuration")
+                Text("Save C-3PO Bridge Settings")
             }
         }
     }

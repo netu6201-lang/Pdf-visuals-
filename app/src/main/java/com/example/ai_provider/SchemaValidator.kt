@@ -75,6 +75,8 @@ object SchemaValidator {
                     name = entity.name.trim(),
                     type = entity.type.lowercase().trim().ifBlank { "concept" },
                     description = entity.description.trim(),
+                    backgroundInfo = entity.backgroundInfo.trim(),
+                    contextBridge = entity.contextBridge.trim(),
                     epistemicStatus = EpistemicStatus.fromWire(entity.epistemicStatus).wireValue,
                     sourcePages = sanitizePages(entity.sourcePages)
                 )
@@ -91,6 +93,7 @@ object SchemaValidator {
                     startDate = ev.startDate?.trim()?.takeIf { it.isNotEmpty() },
                     endDate = ev.endDate?.trim()?.takeIf { it.isNotEmpty() },
                     track = ev.track.trim().ifBlank { "Primary" },
+                    backgroundInfo = ev.backgroundInfo.trim(),
                     epistemicStatus = EpistemicStatus.fromWire(ev.epistemicStatus).wireValue,
                     sourcePages = sanitizePages(ev.sourcePages)
                 )
@@ -120,6 +123,7 @@ object SchemaValidator {
                 loc.copy(
                     id = loc.id.trim().ifBlank { "loc_${idx + 1}" },
                     name = loc.name.trim(),
+                    backgroundInfo = loc.backgroundInfo.trim(),
                     latitude = if (hasValidCoords) loc.latitude else null,
                     longitude = if (hasValidCoords) loc.longitude else null,
                     sourcePages = sanitizePages(loc.sourcePages)
@@ -177,6 +181,7 @@ object SchemaValidator {
             pageNumber = expectedPageNumber,
             analyzedPages = defaultPages,
             summary = finalSummary,
+            pageContextSummary = parsed.pageContextSummary.trim(),
             entities = normalizedEntities,
             events = normalizedEvents,
             relationships = normalizedRelationships,
@@ -215,7 +220,6 @@ object SchemaValidator {
                 return parsed.copy(citedPages = cleanPages)
             }
         }
-        // Fallback: extract plain text answer + inline [p. 12] / page 12 references
         val pageRegex = Regex("""(?i)(?:p\.|page)\s*(\d+)""")
         val foundPages = pageRegex.findAll(rawText)
             .mapNotNull { it.groupValues.getOrNull(1)?.toIntOrNull() }
@@ -238,6 +242,10 @@ object SchemaValidator {
         causalChains: List<ExtractedCausalChain>
     ): List<VisualizationRecommendation> {
         val recs = mutableListOf<VisualizationRecommendation>()
+        recs += VisualizationRecommendation(
+            type = VisualizationMode.PAGE_SPACE_3D.wireValue,
+            reason = "Interactive 3D Page Space with clickable concepts, prev/next context & background info."
+        )
         if (entities.size >= 2) {
             recs += VisualizationRecommendation(
                 type = VisualizationMode.INVESTIGATION_BOARD.wireValue,
@@ -270,12 +278,6 @@ object SchemaValidator {
             recs += VisualizationRecommendation(
                 type = VisualizationMode.CAUSE_EFFECT.wireValue,
                 reason = "${causalChains.size} cause-and-effect chain(s) detected."
-            )
-        }
-        if (recs.isEmpty()) {
-            recs += VisualizationRecommendation(
-                type = VisualizationMode.INVESTIGATION_BOARD.wireValue,
-                reason = "Pin notes and source evidence to build an investigation workspace."
             )
         }
         return recs

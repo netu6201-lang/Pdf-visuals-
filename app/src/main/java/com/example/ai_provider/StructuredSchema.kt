@@ -13,7 +13,7 @@ enum class EpistemicStatus(val wireValue: String, val label: String) {
     companion object {
         fun fromWire(value: String?): EpistemicStatus = when (value?.lowercase()?.trim()) {
             "explicit_fact", "explicit", "fact", "source" -> EXPLICIT_FACT
-            "ai_interpretation", "interpretation", "inferred", "inference" -> AI_INTERPRETATION
+            "ai_interpretation", "interpretation", "inferred", "inference", "context", "background" -> AI_INTERPRETATION
             "uncertain", "missing", "unverified" -> UNCERTAIN
             else -> EXPLICIT_FACT
         }
@@ -21,6 +21,7 @@ enum class EpistemicStatus(val wireValue: String, val label: String) {
 }
 
 enum class VisualizationMode(val wireValue: String, val title: String, val shortLabel: String) {
+    PAGE_SPACE_3D("page_space_3d", "3D Page Space", "3D Page"),
     INVESTIGATION_BOARD("investigation_board", "Investigation Board", "Board"),
     TIMELINE("timeline", "Historical Timeline", "Timeline"),
     GEOGRAPHIC_ATLAS("geographic_atlas", "Geographic Atlas", "Atlas"),
@@ -30,6 +31,7 @@ enum class VisualizationMode(val wireValue: String, val title: String, val short
 
     companion object {
         fun fromWire(value: String?): VisualizationMode? = when (value?.lowercase()?.trim()) {
+            "page_space_3d", "3d_page_space", "3d_space", "page_3d" -> PAGE_SPACE_3D
             "investigation_board", "board", "investigation" -> INVESTIGATION_BOARD
             "timeline", "chronology" -> TIMELINE
             "geographic_atlas", "atlas", "map", "geography" -> GEOGRAPHIC_ATLAS
@@ -47,6 +49,7 @@ data class StructuredAnalysisPayload(
     @Json(name = "page_number") val pageNumber: Int = 1,
     @Json(name = "analyzed_pages") val analyzedPages: List<Int> = emptyList(),
     @Json(name = "summary") val summary: String = "",
+    @Json(name = "page_context_summary") val pageContextSummary: String = "",
     @Json(name = "entities") val entities: List<ExtractedEntity> = emptyList(),
     @Json(name = "events") val events: List<ExtractedEvent> = emptyList(),
     @Json(name = "relationships") val relationships: List<ExtractedRelationship> = emptyList(),
@@ -64,6 +67,8 @@ data class ExtractedEntity(
     @Json(name = "name") val name: String = "",
     @Json(name = "type") val type: String = "concept",
     @Json(name = "description") val description: String = "",
+    @Json(name = "background_info") val backgroundInfo: String = "",
+    @Json(name = "context_bridge") val contextBridge: String = "",
     @Json(name = "epistemic_status") val epistemicStatus: String = "explicit_fact",
     @Json(name = "source_pages") val sourcePages: List<Int> = emptyList()
 )
@@ -79,6 +84,7 @@ data class ExtractedEvent(
     @Json(name = "track") val track: String = "Primary",
     @Json(name = "location") val location: String? = null,
     @Json(name = "description") val description: String = "",
+    @Json(name = "background_info") val backgroundInfo: String = "",
     @Json(name = "epistemic_status") val epistemicStatus: String = "explicit_fact",
     @Json(name = "source_pages") val sourcePages: List<Int> = emptyList()
 )
@@ -99,6 +105,7 @@ data class ExtractedLocation(
     @Json(name = "name") val name: String = "",
     @Json(name = "region_type") val regionType: String = "place",
     @Json(name = "description") val description: String = "",
+    @Json(name = "background_info") val backgroundInfo: String = "",
     @Json(name = "latitude") val latitude: Double? = null,
     @Json(name = "longitude") val longitude: Double? = null,
     @Json(name = "route_to") val routeTo: String? = null,

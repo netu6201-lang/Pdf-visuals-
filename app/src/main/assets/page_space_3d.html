@@ -1,0 +1,545 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no" />
+<title>3D Page Space</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; user-select: none; -webkit-user-select: none; }
+  html, body {
+    width: 100%; height: 100%; overflow: hidden;
+    background: radial-gradient(circle at 50% 42%, #1d1b18 0%, #100f0d 55%, #070706 100%);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    color: #f4efe6;
+    touch-action: none;
+  }
+  canvas { display: block; width: 100%; height: 100%; }
+  #hint {
+    position: fixed; bottom: 12px; left: 50%; transform: translateX(-50%);
+    background: rgba(18, 16, 14, 0.78);
+    border: 1px solid rgba(212, 168, 83, 0.35);
+    color: #d8ccb8; font-size: 11px; letter-spacing: 0.4px;
+    padding: 6px 12px; border-radius: 999px;
+    pointer-events: none; white-space: nowrap;
+    backdrop-filter: blur(8px);
+  }
+</style>
+</head>
+<body>
+<canvas id="space"></canvas>
+<div id="hint">Drag to orbit 360° · Pinch to zoom · Tap page or any concept</div>
+<script>
+(() => {
+  const canvas = document.getElementById("space");
+  const ctx = canvas.getContext("2d");
+
+  let W = 0, H = 0, DPR = Math.min(window.devicePixelRatio || 1, 2);
+  function resize() {
+    W = window.innerWidth;
+    H = window.innerHeight;
+    canvas.width = Math.floor(W * DPR);
+    canvas.height = Math.floor(H * DPR);
+    ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  }
+  window.addEventListener("resize", resize);
+  resize();
+
+  // Camera state
+  let yaw = -0.22;
+  let pitch = 0.14;
+  let targetYaw = -0.22;
+  let targetPitch = 0.14;
+  let zoom = 1.0;
+  let targetZoom = 1.0;
+  let autoSpin = true;
+  let selectedId = null;
+  let activeFilter = "all";
+
+  // Scene data
+  let pageMeta = { pageNumber: 1, bookTitle: "", summary: "" };
+  let pageImg = null;
+  let pageImgLoaded = false;
+  let nodes = [];
+  let edges = [];
+
+  // Ambient starfield
+  const stars = Array.from({ length: 120 }, () => ({
+    x: (Math.random() - 0.5) * 1800,
+    y: (Math.random() - 0.5) * 1400,
+    z: (Math.random() - 0.5) * 1400,
+    r: Math.random() * 1.6 + 0.4,
+    a: Math.random() * 0.55 + 0.18
+  }));
+
+  const TYPE_COLORS = {
+    page: "#D4A853",
+    person: "#E6A95C",
+    organization: "#D88C51",
+    civilization: "#E29578",
+    concept: "#5BC0EB",
+    theory: "#7C9EFF",
+    historical_event: "#E65F5C",
+    event: "#E65F5C",
+    location: "#6AD58B",
+    causal: "#C084FC",
+    comparison: "#F472B6",
+    quote: "#F6BD60"
+  };
+
+  function colorFor(cat, type) {
+    return TYPE_COLORS[type] || TYPE_COLORS[cat] || "#D4A853";
+  }
+
+  function project(x, y, z) {
+    // Rotate around Y (yaw) then X (pitch)
+    const cy = Math.cos(yaw), sy = Math.sin(yaw);
+    const cp = Math.cos(pitch), sp = Math.sin(pitch);
+
+    const x1 = x * cy - z * sy;
+    const z1 = x * sy + z * cy;
+    const y2 = y * cp - z1 * sp;
+    const z2 = y * sp + z1 * cp;
+
+    const fov = 760 * zoom;
+    const camDist = 660;
+    const denom = Math.max(80, camDist + z2);
+    const scale = fov / denom;
+    return {
+      sx: W * 0.5 + x1 * scale,
+      sy: H * 0.5 + y2 * scale,
+      scale,
+      z: z2
+    };
+  }
+
+  window.loadScene = function(payload) {
+    pageMeta = payload.page || { pageNumber: 1, bookTitle: "", summary: "" };
+    nodes = [];
+    edges = payload.edges || [];
+
+    if (payload.pageImageBase64) {
+      pageImgLoaded = false;
+      const img = new Image();
+      img.onload = () => { pageImg = img; pageImgLoaded = true; };
+      img.src = payload.pageImageBase64;
+    } else {
+      pageImg = null;
+      pageImgLoaded = false;
+    }
+
+    const rawNodes = payload.nodes || [];
+    const total = rawNodes.length;
+    rawNodes.forEach((n, idx) => {
+      // Arrange concepts in 2 elegant 3D orbital rings around the central floating page
+      const ring = idx % 2;
+      const ringRadius = ring === 0 ? 225 : 305;
+      const angle = (idx / Math.max(1, total)) * Math.PI * 2 + (ring * 0.35);
+      const ySpread = ((idx % 5) - 2) * 58 + (ring === 0 ? -15 : 18);
+      nodes.push({
+        ...n,
+        x: Math.cos(angle) * ringRadius,
+        y: ySpread,
+        z: Math.sin(angle) * ringRadius * 0.85,
+        color: colorFor(n.category, n.type),
+        phase: idx * 0.7
+      });
+    });
+  };
+
+  window.setFilter = function(filter) {
+    activeFilter = filter || "all";
+  };
+
+  window.resetCamera = function() {
+    targetYaw = -0.22;
+    targetPitch = 0.14;
+    targetZoom = 1.0;
+    selectedId = null;
+    autoSpin = true;
+  };
+
+  window.focusNode = function(id) {
+    selectedId = id;
+    autoSpin = false;
+    if (id === "__PAGE__") {
+      targetYaw = 0;
+      targetPitch = 0.06;
+      targetZoom = 1.18;
+      return;
+    }
+    const node = nodes.find(n => n.id === id);
+    if (!node) return;
+    targetYaw = -Math.atan2(node.x, node.z) + 0.25;
+    targetPitch = Math.max(-0.55, Math.min(0.55, node.y / 420));
+    targetZoom = 1.15;
+  };
+
+  function isNodeVisible(n) {
+    if (activeFilter === "all") return true;
+    return n.category === activeFilter;
+  }
+
+  // Hitboxes updated each frame
+  let hitTargets = [];
+
+  function drawPageCard(time) {
+    const floatY = Math.sin(time * 0.0014) * 5;
+    const w = 138, h = 192;
+    const corners3D = [
+      { x: -w * 0.5, y: -h * 0.5 + floatY, z: 0 },
+      { x:  w * 0.5, y: -h * 0.5 + floatY, z: 0 },
+      { x:  w * 0.5, y:  h * 0.5 + floatY, z: 0 },
+      { x: -w * 0.5, y:  h * 0.5 + floatY, z: 0 }
+    ];
+    const pts = corners3D.map(c => project(c.x, c.y, c.z));
+    const center = project(0, floatY, 0);
+
+    // Outer ambient brass halo
+    const grad = ctx.createRadialGradient(center.sx, center.sy, 10, center.sx, center.sy, 145 * center.scale);
+    grad.addColorStop(0, "rgba(212, 168, 83, 0.28)");
+    grad.addColorStop(1, "rgba(212, 168, 83, 0)");
+    ctx.fillStyle = grad;
+    ctx.beginPath();
+    ctx.arc(center.sx, center.sy, 145 * center.scale, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Draw perspective quad
+    ctx.save();
+    ctx.beginPath();
+    ctx.moveTo(pts[0].sx, pts[0].sy);
+    ctx.lineTo(pts[1].sx, pts[1].sy);
+    ctx.lineTo(pts[2].sx, pts[2].sy);
+    ctx.lineTo(pts[3].sx, pts[3].sy);
+    ctx.closePath();
+    ctx.fillStyle = "#FAF5EB";
+    ctx.fill();
+
+    // Clip and render actual PDF page bitmap inside bounding box
+    const minX = Math.min(pts[0].sx, pts[1].sx, pts[2].sx, pts[3].sx);
+    const maxX = Math.max(pts[0].sx, pts[1].sx, pts[2].sx, pts[3].sx);
+    const minY = Math.min(pts[0].sy, pts[1].sy, pts[2].sy, pts[3].sy);
+    const maxY = Math.max(pts[0].sy, pts[1].sy, pts[2].sy, pts[3].sy);
+
+    ctx.clip();
+    if (pageImgLoaded && pageImg) {
+      ctx.drawImage(pageImg, minX, minY, Math.max(10, maxX - minX), Math.max(10, maxY - minY));
+    } else {
+      ctx.fillStyle = "#F4ECDC";
+      ctx.fillRect(minX, minY, maxX - minX, maxY - minY);
+      ctx.fillStyle = "#3A3228";
+      ctx.font = `700 ${Math.max(10, 14 * center.scale)}px Georgia, serif`;
+      ctx.textAlign = "center";
+      ctx.fillText(`PAGE ${pageMeta.pageNumber}`, center.sx, center.sy - 8 * center.scale);
+      ctx.font = `${Math.max(8, 10 * center.scale)}px sans-serif`;
+      ctx.fillStyle = "#6B5E4F";
+      ctx.fillText("Tap for Page Overview", center.sx, center.sy + 14 * center.scale);
+    }
+    ctx.restore();
+
+    // Glowing brass frame border
+    ctx.beginPath();
+    ctx.moveTo(pts[0].sx, pts[0].sy);
+    ctx.lineTo(pts[1].sx, pts[1].sy);
+    ctx.lineTo(pts[2].sx, pts[2].sy);
+    ctx.lineTo(pts[3].sx, pts[3].sy);
+    ctx.closePath();
+    ctx.lineWidth = selectedId === "__PAGE__" ? 3.2 : 1.8;
+    ctx.strokeStyle = selectedId === "__PAGE__" ? "#FFE194" : "rgba(212, 168, 83, 0.88)";
+    ctx.stroke();
+
+    // Floating page badge above card
+    const badgeY = minY - 12;
+    ctx.font = "600 11px sans-serif";
+    const label = `PAGE ${pageMeta.pageNumber} · FOCUS`;
+    const tw = ctx.measureText(label).width + 18;
+    ctx.fillStyle = "rgba(20, 18, 15, 0.88)";
+    roundRect(ctx, center.sx - tw / 2, badgeY - 18, tw, 20, 10);
+    ctx.fill();
+    ctx.strokeStyle = "rgba(212, 168, 83, 0.65)";
+    ctx.lineWidth = 1;
+    ctx.stroke();
+    ctx.fillStyle = "#F3D38C";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText(label, center.sx, badgeY - 8);
+
+    hitTargets.push({
+      id: "__PAGE__",
+      z: center.z,
+      isRect: true,
+      minX, maxX, minY, maxY
+    });
+  }
+
+  function roundRect(ctx, x, y, w, h, r) {
+    ctx.beginPath();
+    ctx.moveTo(x + r, y);
+    ctx.arcTo(x + w, y, x + w, y + h, r);
+    ctx.arcTo(x + w, y + h, x, y + h, r);
+    ctx.arcTo(x, y + h, x, y, r);
+    ctx.arcTo(x, y, x + w, y, r);
+    ctx.closePath();
+  }
+
+  function render(time) {
+    if (autoSpin) {
+      targetYaw += 0.0018;
+    }
+    yaw += (targetYaw - yaw) * 0.1;
+    pitch += (targetPitch - pitch) * 0.1;
+    zoom += (targetZoom - zoom) * 0.12;
+
+    ctx.clearRect(0, 0, W, H);
+    hitTargets = [];
+
+    // 1. Ambient stars
+    for (const s of stars) {
+      const p = project(s.x, s.y, s.z);
+      if (p.sx < -10 || p.sx > W + 10 || p.sy < -10 || p.sy > H + 10) continue;
+      ctx.fillStyle = `rgba(235, 220, 190, ${s.a})`;
+      ctx.beginPath();
+      ctx.arc(p.sx, p.sy, Math.max(0.5, s.r * p.scale * 0.7), 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // 2. Subtle orbital rings around page
+    ctx.save();
+    ctx.strokeStyle = "rgba(212, 168, 83, 0.10)";
+    ctx.lineWidth = 1;
+    for (const rad of [225, 305]) {
+      ctx.beginPath();
+      for (let i = 0; i <= 64; i++) {
+        const a = (i / 64) * Math.PI * 2;
+        const p = project(Math.cos(a) * rad, 0, Math.sin(a) * rad * 0.85);
+        if (i === 0) ctx.moveTo(p.sx, p.sy);
+        else ctx.lineTo(p.sx, p.sy);
+      }
+      ctx.stroke();
+    }
+    ctx.restore();
+
+    const pageCenter = project(0, Math.sin(time * 0.0014) * 5, 0);
+    const visibleNodes = nodes.filter(isNodeVisible);
+    const projectedMap = new Map();
+
+    // Project all visible nodes
+    const drawList = [];
+    for (const n of visibleNodes) {
+      const bob = Math.sin(time * 0.002 + n.phase) * 5;
+      const p = project(n.x, n.y + bob, n.z);
+      projectedMap.set(n.id, { node: n, p });
+      drawList.push({ kind: "node", z: p.z, node: n, p });
+    }
+    drawList.push({ kind: "page", z: pageCenter.z });
+
+    // 3. Draw tethers from page center to each concept node
+    for (const item of projectedMap.values()) {
+      const { node, p } = item;
+      const isSel = selectedId === node.id;
+      ctx.beginPath();
+      ctx.moveTo(pageCenter.sx, pageCenter.sy);
+      ctx.lineTo(p.sx, p.sy);
+      ctx.strokeStyle = isSel ? node.color : "rgba(212, 168, 83, 0.22)";
+      ctx.lineWidth = isSel ? 2.0 : 1.0;
+      ctx.stroke();
+    }
+
+    // 4. Draw inter-concept relationship edges
+    for (const e of edges) {
+      const a = projectedMap.get(e.source);
+      const b = projectedMap.get(e.target);
+      if (!a || !b) continue;
+      const highlight = selectedId === e.source || selectedId === e.target;
+      ctx.beginPath();
+      ctx.moveTo(a.p.sx, a.p.sy);
+      ctx.lineTo(b.p.sx, b.p.sy);
+      ctx.strokeStyle = highlight ? "rgba(230, 95, 92, 0.85)" : "rgba(230, 95, 92, 0.28)";
+      ctx.lineWidth = highlight ? 2.0 : 1.1;
+      ctx.setLineDash(highlight ? [] : [4, 4]);
+      ctx.stroke();
+      ctx.setLineDash([]);
+    }
+
+    // 5. Depth-sort back-to-front (higher z is farther away)
+    drawList.sort((a, b) => b.z - a.z);
+
+    for (const item of drawList) {
+      if (item.kind === "page") {
+        drawPageCard(time);
+      } else {
+        const { node, p } = item;
+        const isSel = selectedId === node.id;
+        const radius = Math.max(9, Math.min(26, (isSel ? 17 : 13) * p.scale));
+
+        // Glow
+        const glow = ctx.createRadialGradient(p.sx, p.sy, 2, p.sx, p.sy, radius * 2.4);
+        glow.addColorStop(0, isSel ? node.color : node.color + "88");
+        glow.addColorStop(1, "rgba(0,0,0,0)");
+        ctx.fillStyle = glow;
+        ctx.beginPath();
+        ctx.arc(p.sx, p.sy, radius * 2.4, 0, Math.PI * 2);
+        ctx.fill();
+
+        // Core orb
+        ctx.beginPath();
+        ctx.arc(p.sx, p.sy, radius, 0, Math.PI * 2);
+        ctx.fillStyle = "#181512";
+        ctx.fill();
+        ctx.lineWidth = isSel ? 3 : 2;
+        ctx.strokeStyle = node.color;
+        ctx.stroke();
+
+        // Inner dot
+        ctx.beginPath();
+        ctx.arc(p.sx, p.sy, radius * 0.42, 0, Math.PI * 2);
+        ctx.fillStyle = node.color;
+        ctx.fill();
+
+        // Label pill
+        const shortName = node.label.length > 22 ? node.label.slice(0, 20) + "…" : node.label;
+        const fontSize = Math.max(9, Math.min(13, Math.round(11 * p.scale)));
+        ctx.font = `600 ${fontSize}px sans-serif`;
+        const tw = ctx.measureText(shortName).width + 14;
+        const th = fontSize + 8;
+        const lx = p.sx - tw / 2;
+        const ly = p.sy + radius + 5;
+
+        ctx.fillStyle = isSel ? "rgba(38, 30, 20, 0.96)" : "rgba(16, 14, 12, 0.84)";
+        roundRect(ctx, lx, ly, tw, th, 8);
+        ctx.fill();
+        ctx.strokeStyle = isSel ? node.color : "rgba(255,255,255,0.16)";
+        ctx.lineWidth = isSel ? 1.4 : 0.8;
+        ctx.stroke();
+
+        ctx.fillStyle = isSel ? "#FFF6E3" : "#EAE2D3";
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillText(shortName, p.sx, ly + th / 2);
+
+        hitTargets.push({
+          id: node.id,
+          z: p.z,
+          isRect: false,
+          cx: p.sx,
+          cy: p.sy,
+          r: Math.max(28, radius + 16),
+          lx, ly, lw: tw, lh: th
+        });
+      }
+    }
+
+    requestAnimationFrame(render);
+  }
+  requestAnimationFrame(render);
+
+  // Pointer & touch gestures
+  let dragging = false;
+  let moved = false;
+  let lastX = 0, lastY = 0;
+  let startX = 0, startY = 0;
+  let pinchDist = 0;
+
+  function pickAt(x, y) {
+    // Check front-most first (lowest z)
+    const sorted = [...hitTargets].sort((a, b) => a.z - b.z);
+    for (const t of sorted) {
+      if (t.isRect) {
+        if (x >= t.minX && x <= t.maxX && y >= t.minY && y <= t.maxY) return t.id;
+      } else {
+        const dx = x - t.cx, dy = y - t.cy;
+        const inOrb = (dx * dx + dy * dy) <= t.r * t.r;
+        const inLabel = x >= t.lx && x <= t.lx + t.lw && y >= t.ly && y <= t.ly + t.lh;
+        if (inOrb || inLabel) return t.id;
+      }
+    }
+    return null;
+  }
+
+  canvas.addEventListener("touchstart", (e) => {
+    autoSpin = false;
+    if (e.touches.length === 1) {
+      dragging = true;
+      moved = false;
+      startX = lastX = e.touches[0].clientX;
+      startY = lastY = e.touches[0].clientY;
+    } else if (e.touches.length === 2) {
+      dragging = false;
+      const dx = e.touches[0].clientX - e.touches[1].clientX;
+      const dy = e.touches[0].clientY - e.touches[1].clientY;
+      pinchDist = Math.hypot(dx, dy);
+    }
+  }, { passive: true });
+
+  canvas.addEventListener("touchmove", (e) => {
+    if (e.touches.length === 1 && dragging) {
+      const cx = e.touches[0].clientX;
+      const cy = e.touches[0].clientY;
+      const dx = cx - lastX;
+      const dy = cy - lastY;
+      if (Math.hypot(cx - startX, cy - startY) > 10) moved = true;
+      targetYaw += dx * 0.0085;
+      targetPitch = Math.max(-1.05, Math.min(1.05, targetPitch + dy * 0.007));
+      lastX = cx;
+      lastY = cy;
+    } else if (e.touches.length === 2) {
+      moved = true;
+      const dx = e.touches[0].clientX - e.touches[1].clientX;
+      const dy = e.touches[0].clientY - e.touches[1].clientY;
+      const d = Math.hypot(dx, dy);
+      if (pinchDist > 0) {
+        targetZoom = Math.max(0.55, Math.min(2.2, targetZoom * (d / pinchDist)));
+      }
+      pinchDist = d;
+    }
+  }, { passive: true });
+
+  canvas.addEventListener("touchend", (e) => {
+    if (dragging && !moved && e.changedTouches.length > 0) {
+      const tx = e.changedTouches[0].clientX;
+      const ty = e.changedTouches[0].clientY;
+      const hit = pickAt(tx, ty);
+      if (hit) {
+        selectedId = hit;
+        if (window.AndroidBridge && window.AndroidBridge.onNodeSelected) {
+          window.AndroidBridge.onNodeSelected(hit);
+        }
+      }
+    }
+    dragging = false;
+    pinchDist = 0;
+  }, { passive: true });
+
+  // Mouse fallback for desktop/emulator
+  canvas.addEventListener("mousedown", (e) => {
+    autoSpin = false;
+    dragging = true;
+    moved = false;
+    startX = lastX = e.clientX;
+    startY = lastY = e.clientY;
+  });
+  window.addEventListener("mousemove", (e) => {
+    if (!dragging) return;
+    const dx = e.clientX - lastX;
+    const dy = e.clientY - lastY;
+    if (Math.hypot(e.clientX - startX, e.clientY - startY) > 6) moved = true;
+    targetYaw += dx * 0.008;
+    targetPitch = Math.max(-1.05, Math.min(1.05, targetPitch + dy * 0.006));
+    lastX = e.clientX;
+    lastY = e.clientY;
+  });
+  window.addEventListener("mouseup", (e) => {
+    if (dragging && !moved) {
+      const hit = pickAt(e.clientX, e.clientY);
+      if (hit) {
+        selectedId = hit;
+        if (window.AndroidBridge && window.AndroidBridge.onNodeSelected) {
+          window.AndroidBridge.onNodeSelected(hit);
+        }
+      }
+    }
+    dragging = false;
+  });
+})();
+</script>
+</body>
+</html>

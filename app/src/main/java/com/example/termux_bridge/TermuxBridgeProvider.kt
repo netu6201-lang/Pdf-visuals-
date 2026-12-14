@@ -7,6 +7,8 @@ import com.example.ai_provider.AskBookRequest
 import com.example.ai_provider.AskBookResponse
 import com.example.ai_provider.BridgeHealthStatus
 import com.example.ai_provider.CURRENT_SCHEMA_VERSION
+import com.example.ai_provider.QueuedJobSubmission
+import com.example.ai_provider.ReadyQueueJob
 import com.example.ai_provider.SchemaValidator
 import com.example.ai_provider.ValidatedAnalysisResult
 import com.example.settings.BridgeProtocol
@@ -28,9 +30,8 @@ import java.net.SocketTimeoutException
 import java.util.concurrent.TimeUnit
 
 /**
- * Configurable local HTTP bridge adapter for OpenCode running in Termux.
- * Supports both the dedicated OpenCode Bridge REST contract and OpenAI-compatible local APIs.
- * Uses pure-JVM Moshi serialization (zero org.json dependency) and never logs auth credentials.
+ * Local HTTP bridge adapter for C-3PO Archive Queue (and optional local REST / OpenAI endpoints).
+ * Uses a shared singleton OkHttpClient pool to prevent thread/socket leaks across requests.
  */
 class TermuxBridgeProvider(
     private val settings: BridgeSettings
@@ -38,7 +39,8 @@ class TermuxBridgeProvider(
 
     override val providerName: String
         get() = when (settings.protocol) {
-            BridgeProtocol.OPENCODE_CUSTOM -> "Termux OpenCode Bridge"
+            BridgeProtocol.C3PO_QUEUE -> "C-3PO MCP Queue Bridge"
+            BridgeProtocol.OPENCODE_CUSTOM -> "Custom Local REST Bridge"
             BridgeProtocol.OPENAI_COMPATIBLE -> "Local OpenAI-Compatible Bridge"
         }
 
@@ -46,8 +48,8 @@ class TermuxBridgeProvider(
 
     private fun buildClient(): OkHttpClient {
         val timeout = settings.timeoutSeconds.toLong().coerceIn(15L, 300L)
-        return OkHttpClient.Builder()
-            .connectTimeout(15L, TimeUnit.SECONDS)
+        return sharedClient.newBuilder()
+            .connectTimeout(10L, TimeUnit.SECONDS)
             .readTimeout(timeout, TimeUnit.SECONDS)
             .writeTimeout(30L, TimeUnit.SECONDS)
             .build()
@@ -66,7 +68,7 @@ class TermuxBridgeProvider(
     override suspend fun testConnection(): BridgeHealthStatus = withContext(Dispatchers.IO) {
         val start = System.currentTimeMillis()
         val url = when (settings.protocol) {
-            BridgeProtocol.OPENCODE_CUSTOM -> "${baseUrl()}/health"
+            BridgeProtocol.C3PO_QUEUE, BridgeProtocol.OPENCODE_CUSTOM -> "${baseUrl()}/health"
             BridgeProtocol.OPENAI_COMPATIBLE -> "${baseUrl()}/v1/models"
         }
         try {
@@ -79,13 +81,21 @@ class TermuxBridgeProvider(
                 val latency = System.currentTimeMillis() - start
                 val body = response.body?.string().orEmpty()
                 if (response.isSuccessful) {
-                    val version = (parseJsonMap(body)?.get("version") as? String).orEmpty()
+                    val map = parseJsonMap(body)
+                    val version = (map?.get("version") as? String).orEmpty()
+                    val pending = (map?.get("pending_count") as? Number)?.toInt() ?: 0
+                    val ready = (map?.get("ready_count") as? Number)?.toInt() ?: 0
+                    val queueInfo = if (settings.protocol == BridgeProtocol.C3PO_QUEUE) {
+                        " · Queue: $pending pending, $ready ready"
+                    } else ""
                     BridgeHealthStatus(
                         reachable = true,
                         latencyMs = latency,
                         bridgeVersion = version.ifBlank { "HTTP ${response.code}" },
                         protocolLabel = settings.protocol.label,
-                        message = "Connected to ${baseUrl()} (${latency}ms)"
+                        message = "Connected to ${baseUrl()} (${latency}ms)$queueInfo",
+                        pendingCount = pending,
+                        readyCount = ready
                     )
                 } else {
                     BridgeHealthStatus(
@@ -108,7 +118,7 @@ class TermuxBridgeProvider(
 
     override suspend fun fetchAvailableModels(): Result<List<AiModelInfo>> = withContext(Dispatchers.IO) {
         val url = when (settings.protocol) {
-            BridgeProtocol.OPENCODE_CUSTOM -> "${baseUrl()}/models"
+            BridgeProtocol.C3PO_QUEUE, BridgeProtocol.OPENCODE_CUSTOM -> "${baseUrl()}/models"
             BridgeProtocol.OPENAI_COMPATIBLE -> "${baseUrl()}/v1/models"
         }
         runCatching {
@@ -128,29 +138,185 @@ class TermuxBridgeProvider(
         }
     }
 
+    // --- Pure C-3PO MCP Queue Operations ---
+
+    suspend fun submitAnalyzeQueueJob(request: AnalysisRequest): Result<QueuedJobSubmission> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val payload = mapOf(
+                    "book_id" to request.bookId,
+                    "book_title" to request.bookTitle,
+                    "book_author" to request.bookAuthor,
+                    "page_number" to request.pageNumber,
+                    "analyzed_pages" to request.analyzedPages,
+                    "selection_label" to request.selectionLabel,
+                    "prev_page_number" to request.prevPageNumber,
+                    "prev_page_text" to request.prevPageText,
+                    "content" to request.selectedText,
+                    "next_page_number" to request.nextPageNumber,
+                    "next_page_text" to request.nextPageText,
+                    "page_image_base64" to request.pageImageBase64
+                )
+                val jsonBody = mapAdapter.toJson(payload)
+                val req = Request.Builder()
+                    .url("${baseUrl()}/analyze")
+                    .post(jsonBody.toRequestBody(jsonMediaType))
+                    .withAuthHeader()
+                    .build()
+
+                buildClient().newCall(req).execute().use { response ->
+                    if (!response.isSuccessful) {
+                        error(formatHttpFailure(response.code))
+                    }
+                    val body = response.body?.string().orEmpty()
+                    val map = parseJsonMap(body) ?: error("Invalid bridge queue response")
+                    QueuedJobSubmission(
+                        jobId = (map["job_id"] as? String).orEmpty().ifBlank { "queued" },
+                        type = (map["type"] as? String) ?: "analyze",
+                        pageNumber = (map["page_number"] as? Number)?.toInt() ?: request.pageNumber,
+                        hasImage = map["has_image"] as? Boolean ?: false,
+                        hasPrevContext = map["has_prev_context"] as? Boolean ?: false,
+                        hasNextContext = map["has_next_context"] as? Boolean ?: false,
+                        message = (map["message"] as? String).orEmpty()
+                            .ifBlank { "Page ${request.pageNumber} queued for C-3PO." }
+                    )
+                }
+            }.recoverCatching { throw IOException(formatNetworkException(it), it) }
+        }
+
+    suspend fun submitAskQueueJob(request: AskBookRequest): Result<QueuedJobSubmission> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val contextBlock = buildString {
+                    request.pageContexts.toSortedMap().forEach { (page, text) ->
+                        appendLine("--- PAGE $page ---")
+                        appendLine(text.take(3200))
+                    }
+                }
+                val payload = mapOf(
+                    "book_id" to request.bookId,
+                    "book_title" to request.bookTitle,
+                    "book_author" to request.bookAuthor,
+                    "page_number" to request.pageNumber,
+                    "pages" to request.pageContexts.keys.sorted(),
+                    "question" to request.question,
+                    "content" to contextBlock
+                )
+                val jsonBody = mapAdapter.toJson(payload)
+                val req = Request.Builder()
+                    .url("${baseUrl()}/ask")
+                    .post(jsonBody.toRequestBody(jsonMediaType))
+                    .withAuthHeader()
+                    .build()
+
+                buildClient().newCall(req).execute().use { response ->
+                    if (!response.isSuccessful) {
+                        error(formatHttpFailure(response.code))
+                    }
+                    val body = response.body?.string().orEmpty()
+                    val map = parseJsonMap(body) ?: error("Invalid bridge queue response")
+                    QueuedJobSubmission(
+                        jobId = (map["job_id"] as? String).orEmpty().ifBlank { "queued" },
+                        type = "ask",
+                        pageNumber = request.pageNumber,
+                        hasImage = false,
+                        hasPrevContext = false,
+                        hasNextContext = false,
+                        message = (map["message"] as? String).orEmpty()
+                            .ifBlank { "Question queued for C-3PO." }
+                    )
+                }
+            }.recoverCatching { throw IOException(formatNetworkException(it), it) }
+        }
+
+    @Suppress("UNCHECKED_CAST")
+    suspend fun fetchReadyJobs(): Result<List<ReadyQueueJob>> = withContext(Dispatchers.IO) {
+        runCatching {
+            val req = Request.Builder()
+                .url("${baseUrl()}/queue/ready")
+                .get()
+                .withAuthHeader()
+                .build()
+
+            buildClient().newCall(req).execute().use { response ->
+                if (!response.isSuccessful) {
+                    error(formatHttpFailure(response.code))
+                }
+                val body = response.body?.string().orEmpty()
+                val root = parseJsonMap(body) ?: return@runCatching emptyList()
+                val rawJobs = root["jobs"] as? List<*> ?: return@runCatching emptyList()
+                rawJobs.mapNotNull { item ->
+                    val m = item as? Map<*, *> ?: return@mapNotNull null
+                    val id = (m["id"] as? String).orEmpty()
+                    if (id.isBlank()) return@mapNotNull null
+                    val resultObj = m["result"]
+                    val resultRaw = when (resultObj) {
+                        is String -> resultObj
+                        is Map<*, *> -> mapAdapter.toJson(resultObj as Map<String, Any?>)
+                        else -> ""
+                    }
+                    if (resultRaw.isBlank()) return@mapNotNull null
+                    val pagesRaw = (m["analyzed_pages"] as? List<*>)
+                        ?.mapNotNull { (it as? Number)?.toInt() }
+                        .orEmpty()
+                    ReadyQueueJob(
+                        id = id,
+                        type = (m["type"] as? String) ?: "analyze",
+                        bookId = (m["book_id"] as? Number)?.toLong(),
+                        bookTitle = (m["book_title"] as? String).orEmpty(),
+                        pageNumber = (m["page_number"] as? Number)?.toInt() ?: 1,
+                        analyzedPages = pagesRaw,
+                        selectionLabel = (m["selection_label"] as? String).orEmpty(),
+                        question = (m["question"] as? String).orEmpty(),
+                        resultRawJson = resultRaw
+                    )
+                }
+            }
+        }
+    }
+
+    suspend fun markJobConsumed(jobId: String): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            val req = Request.Builder()
+                .url("${baseUrl()}/queue/$jobId/consume")
+                .post("{}".toRequestBody(jsonMediaType))
+                .withAuthHeader()
+                .build()
+            buildClient().newCall(req).execute().use { Unit }
+        }
+    }
+
+    // --- Synchronous Fallback Protocols (REST / OpenAI-Compatible) ---
+
     override suspend fun analyzeSelection(
         request: AnalysisRequest,
         onStreamChunk: (String) -> Unit
     ): Result<ValidatedAnalysisResult> = withContext(Dispatchers.IO) {
         if (request.modelId.isBlank()) {
             return@withContext Result.failure(
-                IllegalStateException("No AI model selected. Fetch available models in Bridge Settings first.")
+                IllegalStateException("No AI model selected. Configure C-3PO Bridge Settings first.")
             )
         }
         val systemPrompt = buildAnalysisSystemPrompt()
         val userPrompt = buildAnalysisUserPrompt(request)
 
         val rawResult = when (settings.protocol) {
-            BridgeProtocol.OPENCODE_CUSTOM -> executeOpenCodeRequest(
+            BridgeProtocol.C3PO_QUEUE, BridgeProtocol.OPENCODE_CUSTOM -> executeOpenCodeRequest(
                 endpointPath = "/analyze",
                 payload = mapOf(
                     "model" to request.modelId,
                     "schema_version" to CURRENT_SCHEMA_VERSION,
                     "stream" to settings.enableStreaming,
+                    "book_id" to request.bookId,
                     "book_title" to request.bookTitle,
                     "book_author" to request.bookAuthor,
                     "page_number" to request.pageNumber,
                     "analyzed_pages" to request.analyzedPages,
+                    "prev_page_number" to request.prevPageNumber,
+                    "prev_page_text" to request.prevPageText,
+                    "next_page_number" to request.nextPageNumber,
+                    "next_page_text" to request.nextPageText,
+                    "page_image_base64" to request.pageImageBase64,
                     "system_prompt" to systemPrompt,
                     "content" to request.selectedText
                 ),
@@ -183,7 +349,7 @@ class TermuxBridgeProvider(
     ): Result<AskBookResponse> = withContext(Dispatchers.IO) {
         if (request.modelId.isBlank()) {
             return@withContext Result.failure(
-                IllegalStateException("No AI model selected. Fetch available models in Bridge Settings first.")
+                IllegalStateException("No AI model selected. Configure C-3PO Bridge Settings first.")
             )
         }
         val allowedPages = request.pageContexts.keys.sorted()
@@ -206,7 +372,7 @@ class TermuxBridgeProvider(
         }
 
         val rawResult = when (settings.protocol) {
-            BridgeProtocol.OPENCODE_CUSTOM -> executeOpenCodeRequest(
+            BridgeProtocol.C3PO_QUEUE, BridgeProtocol.OPENCODE_CUSTOM -> executeOpenCodeRequest(
                 endpointPath = "/ask",
                 payload = mapOf(
                     "model" to request.modelId,
@@ -299,6 +465,14 @@ class TermuxBridgeProvider(
     }.recoverCatching { throw IOException(formatNetworkException(it), it) }
 
     companion object ProtocolParsers {
+        private val sharedClient: OkHttpClient by lazy {
+            OkHttpClient.Builder()
+                .connectTimeout(10L, TimeUnit.SECONDS)
+                .readTimeout(120L, TimeUnit.SECONDS)
+                .writeTimeout(30L, TimeUnit.SECONDS)
+                .build()
+        }
+
         private val moshi: Moshi = Moshi.Builder()
             .addLast(KotlinJsonAdapterFactory())
             .build()
@@ -415,49 +589,37 @@ class TermuxBridgeProvider(
         fun formatHttpFailure(code: Int): String = when (code) {
             401, 403 -> "Bridge authentication rejected (HTTP $code). Verify your bearer token."
             404 -> "Bridge endpoint not found (HTTP 404). Check protocol mode and URL."
-            408, 504 -> "Bridge timed out waiting for the local model (HTTP $code)."
-            in 500..599 -> "Termux bridge server error (HTTP $code). Check Termux logs."
+            408, 504 -> "Bridge timed out waiting for response (HTTP $code)."
+            in 500..599 -> "C-3PO bridge server error (HTTP $code). Check Termux bridge logs."
             else -> "Bridge returned unexpected status HTTP $code."
         }
 
         fun formatNetworkException(e: Throwable): String = when (e) {
-            is ConnectException -> "Cannot reach Termux bridge. Ensure your OpenCode HTTP bridge is running in Termux."
-            is SocketTimeoutException -> "Request timed out. Increase timeout in Bridge Settings for larger local models."
+            is ConnectException -> "Cannot reach C-3PO bridge on 127.0.0.1:8787. Start it in Termux (bash ~/pdfv-bridge/ctl.sh start)."
+            is SocketTimeoutException -> "Request timed out. Increase timeout in Bridge Settings."
             else -> e.message ?: "Bridge connection failed."
         }
 
         fun buildAnalysisSystemPrompt(): String = """
             You are Visual Archive's structured knowledge extraction engine.
-            Analyze ONLY the provided PDF source text. Never invent facts, citations, dates, or geographic coordinates.
-            Clearly tag epistemic_status as "explicit_fact", "ai_interpretation", or "uncertain".
-            Include latitude/longitude ONLY if the location is unambiguously known and verified; otherwise leave them null.
-            Return ONLY valid JSON conforming to schema_version "$CURRENT_SCHEMA_VERSION":
-            {
-              "schema_version": "$CURRENT_SCHEMA_VERSION",
-              "page_number": 1,
-              "analyzed_pages": [1],
-              "summary": "concise scholarly summary",
-              "entities": [{"id":"ent_1","name":"","type":"person|organization|civilization|historical_event|concept|theory","description":"","epistemic_status":"explicit_fact","source_pages":[1]}],
-              "events": [{"id":"ev_1","name":"","start_date":"YYYY or null","end_date":null,"is_date_uncertain":false,"period":"","track":"Primary","location":"","description":"","epistemic_status":"explicit_fact","source_pages":[1]}],
-              "relationships": [{"source_id":"ent_1","target_id":"ent_2","relationship":"","evidence":"","epistemic_status":"explicit_fact","source_pages":[1]}],
-              "locations": [{"id":"loc_1","name":"","region_type":"city|territory|route","description":"","latitude":null,"longitude":null,"route_to":null,"route_type":null,"source_pages":[1]}],
-              "comparisons": [{"id":"cmp_1","title":"","category":"ideology|person|theory|civilization","subject_a":"","subject_b":"","similarities":[],"differences":[],"conflicts":[],"epistemic_status":"explicit_fact","source_pages":[1]}],
-              "causal_chains": [{"id":"cc_1","cause":"","intermediate":null,"consequence":"","relationship_kind":"direct|indirect","evidence":"","epistemic_status":"explicit_fact","source_pages":[1]}],
-              "quotations": [{"quote":"","speaker":null,"context":"","source_pages":[1]}],
-              "visualization_recommendations": [{"type":"investigation_board|timeline|geographic_atlas|knowledge_graph|comparison_board|cause_effect","reason":""}],
-              "uncertainties": [{"topic":"","detail":"","source_pages":[1]}]
-            }
+            Analyze the provided primary PDF page using previous/next page context for deeper comprehension.
+            Include rich `background_info` and `context_bridge` fields for each key concept so the reader understands the page deeply in 3D Page Space.
+            Return ONLY valid JSON conforming to schema_version "$CURRENT_SCHEMA_VERSION".
         """.trimIndent()
 
         fun buildAnalysisUserPrompt(request: AnalysisRequest): String = buildString {
-            appendLine("Book Title: ${request.bookTitle}")
-            appendLine("Author: ${request.bookAuthor}")
-            appendLine("Selection: ${request.selectionLabel}")
-            appendLine("Primary Page Number: ${request.pageNumber}")
-            appendLine("Analyzed Pages: ${request.analyzedPages.joinToString(", ")}")
-            appendLine()
-            appendLine("SOURCE TEXT:")
-            appendLine(request.selectedText.take(12000))
+            appendLine("Book: ${request.bookTitle} by ${request.bookAuthor}")
+            appendLine("Primary Page: ${request.pageNumber}")
+            if (request.prevPageText.isNotBlank()) {
+                appendLine("=== PREVIOUS PAGE (${request.prevPageNumber ?: request.pageNumber - 1}) CONTEXT ===")
+                appendLine(request.prevPageText.take(2400))
+            }
+            appendLine("=== PRIMARY PAGE (${request.pageNumber}) ===")
+            appendLine(request.selectedText.take(8000))
+            if (request.nextPageText.isNotBlank()) {
+                appendLine("=== NEXT PAGE (${request.nextPageNumber ?: request.pageNumber + 1}) CONTEXT ===")
+                appendLine(request.nextPageText.take(2400))
+            }
         }
     }
 }

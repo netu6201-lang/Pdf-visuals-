@@ -191,13 +191,13 @@ fun LibraryScreen(
                                 tint = MaterialTheme.colorScheme.primary
                             )
                             Text(
-                                text = "Step 1 · Connect Termux OpenCode Bridge",
+                                text = "Step 1 · Connect C-3PO Archive Bridge",
                                 style = MaterialTheme.typography.titleMedium,
                                 color = MaterialTheme.colorScheme.onSurface
                             )
                         }
                         Text(
-                            text = "Visual Archive routes AI investigation requests through your own OpenCode environment running in Termux. Configure your local bridge URL and auth token—or enable the local Mock Provider for offline testing. Offline PDF reading works immediately.",
+                            text = "Visual Archive routes AI investigation requests through your own C-3PO environment running in Termux. Configure your local bridge URL and auth token—or enable the local Mock Provider for offline testing. Offline PDF reading works immediately.",
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )

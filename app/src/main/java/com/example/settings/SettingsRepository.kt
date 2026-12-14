@@ -16,9 +16,13 @@ private val Context.archiveSettingsStore: DataStore<Preferences> by preferencesD
 )
 
 enum class BridgeProtocol(val label: String, val description: String) {
+    C3PO_QUEUE(
+        label = "C-3PO MCP Queue",
+        description = "Pure C-3PO local queue (127.0.0.1:8787) — sends prev/current/next page + image snapshot to C-3PO & syncs rich 3D analysis back."
+    ),
     OPENCODE_CUSTOM(
-        label = "OpenCode Bridge REST",
-        description = "Custom Termux OpenCode bridge (/health, /models, /analyze, /ask)"
+        label = "Custom REST Bridge",
+        description = "Direct synchronous HTTP bridge (/health, /models, /analyze, /ask)"
     ),
     OPENAI_COMPATIBLE(
         label = "OpenAI-Compatible Local",
@@ -28,14 +32,14 @@ enum class BridgeProtocol(val label: String, val description: String) {
 
 data class BridgeSettings(
     val endpointUrl: String = "http://127.0.0.1:8787",
-    val protocol: BridgeProtocol = BridgeProtocol.OPENCODE_CUSTOM,
+    val protocol: BridgeProtocol = BridgeProtocol.C3PO_QUEUE,
     val authToken: String = "",
-    val selectedModel: String = "",
+    val selectedModel: String = "c3po-deep-vision",
     val timeoutSeconds: Int = 240,
-    val enableStreaming: Boolean = true,
+    val enableStreaming: Boolean = false,
     val useMockProvider: Boolean = false,
     val darkTheme: Boolean = true,
-    val bridgeConfigured: Boolean = false
+    val bridgeConfigured: Boolean = true
 ) {
     val hasAuthToken: Boolean get() = authToken.isNotBlank()
 }
@@ -56,19 +60,19 @@ class SettingsRepository(private val context: Context) {
 
     val settingsFlow: Flow<BridgeSettings> = context.archiveSettingsStore.data.map { prefs ->
         val protocol = runCatching {
-            BridgeProtocol.valueOf(prefs[Keys.PROTOCOL] ?: BridgeProtocol.OPENCODE_CUSTOM.name)
-        }.getOrDefault(BridgeProtocol.OPENCODE_CUSTOM)
+            BridgeProtocol.valueOf(prefs[Keys.PROTOCOL] ?: BridgeProtocol.C3PO_QUEUE.name)
+        }.getOrDefault(BridgeProtocol.C3PO_QUEUE)
 
         BridgeSettings(
             endpointUrl = prefs[Keys.ENDPOINT_URL] ?: "http://127.0.0.1:8787",
             protocol = protocol,
             authToken = CryptoVault.decrypt(prefs[Keys.ENCRYPTED_TOKEN].orEmpty()),
-            selectedModel = prefs[Keys.SELECTED_MODEL].orEmpty(),
+            selectedModel = prefs[Keys.SELECTED_MODEL]?.ifBlank { "c3po-deep-vision" } ?: "c3po-deep-vision",
             timeoutSeconds = (prefs[Keys.TIMEOUT_SECONDS] ?: 240).coerceIn(15, 300),
-            enableStreaming = prefs[Keys.ENABLE_STREAMING] ?: true,
+            enableStreaming = prefs[Keys.ENABLE_STREAMING] ?: false,
             useMockProvider = prefs[Keys.USE_MOCK_PROVIDER] ?: false,
             darkTheme = prefs[Keys.DARK_THEME] ?: true,
-            bridgeConfigured = prefs[Keys.BRIDGE_CONFIGURED] ?: false
+            bridgeConfigured = prefs[Keys.BRIDGE_CONFIGURED] ?: true
         )
     }
 
@@ -88,7 +92,7 @@ class SettingsRepository(private val context: Context) {
             prefs[Keys.ENDPOINT_URL] = sanitizedUrl.ifBlank { "http://127.0.0.1:8787" }
             prefs[Keys.PROTOCOL] = protocol.name
             prefs[Keys.ENCRYPTED_TOKEN] = encrypted
-            prefs[Keys.SELECTED_MODEL] = selectedModel.trim()
+            prefs[Keys.SELECTED_MODEL] = selectedModel.trim().ifBlank { "c3po-deep-vision" }
             prefs[Keys.TIMEOUT_SECONDS] = timeoutSeconds.coerceIn(15, 300)
             prefs[Keys.ENABLE_STREAMING] = enableStreaming
             prefs[Keys.USE_MOCK_PROVIDER] = useMockProvider

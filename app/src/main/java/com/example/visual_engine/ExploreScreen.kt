@@ -6,12 +6,10 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
@@ -22,6 +20,7 @@ import androidx.compose.material.icons.filled.Dashboard
 import androidx.compose.material.icons.filled.DeviceHub
 import androidx.compose.material.icons.filled.Public
 import androidx.compose.material.icons.filled.Schedule
+import androidx.compose.material.icons.filled.ViewInAr
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
@@ -42,12 +41,15 @@ import com.example.knowledge_graph.KnowledgeGraphView
 import com.example.local_database.KnowledgeEdgeEntity
 import com.example.local_database.KnowledgeNodeEntity
 import com.example.local_database.VisualBoardEntity
+import com.example.page_space_3d.PageSpace3DView
 import com.example.timeline.TimelineModeView
 
 @Composable
 fun ExploreScreen(
     activeMode: VisualizationMode,
     payload: StructuredAnalysisPayload?,
+    bookTitle: String,
+    pageSnapshotBase64: String?,
     activeBoard: VisualBoardEntity?,
     boardNodes: List<KnowledgeNodeEntity>,
     boardEdges: List<KnowledgeEdgeEntity>,
@@ -75,7 +77,6 @@ fun ExploreScreen(
             .fillMaxSize()
             .background(MaterialTheme.colorScheme.background)
     ) {
-        // Editorial Mode Strip Header
         Surface(
             color = MaterialTheme.colorScheme.surface,
             border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
@@ -115,7 +116,6 @@ fun ExploreScreen(
                     }
                 }
 
-                // 6-Mode Switcher Strip with AI recommendation badges
                 LazyRow(
                     contentPadding = PaddingValues(horizontal = 16.dp),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -154,8 +154,14 @@ fun ExploreScreen(
             }
         }
 
-        // Active Visualization Mode Workspace
         when (activeMode) {
+            VisualizationMode.PAGE_SPACE_3D -> PageSpace3DView(
+                payload = payload,
+                bookTitle = bookTitle,
+                pageSnapshotBase64 = pageSnapshotBase64,
+                onJumpToPage = onJumpToPage,
+                modifier = Modifier.weight(1f)
+            )
             VisualizationMode.INVESTIGATION_BOARD -> InvestigationBoardCanvas(
                 board = activeBoard,
                 nodes = boardNodes,
@@ -201,6 +207,7 @@ fun ExploreScreen(
 }
 
 private fun iconForMode(mode: VisualizationMode) = when (mode) {
+    VisualizationMode.PAGE_SPACE_3D -> Icons.Filled.ViewInAr
     VisualizationMode.INVESTIGATION_BOARD -> Icons.Filled.Dashboard
     VisualizationMode.TIMELINE -> Icons.Filled.Schedule
     VisualizationMode.GEOGRAPHIC_ATLAS -> Icons.Filled.Public

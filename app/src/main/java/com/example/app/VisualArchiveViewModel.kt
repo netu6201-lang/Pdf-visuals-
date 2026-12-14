@@ -32,6 +32,7 @@ import com.example.settings.SettingsRepository
 import com.example.termux_bridge.TermuxBridgeProvider
 import com.example.visual_engine.BoardFactory
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -40,6 +41,7 @@ import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 enum class MainDestination(val route: String, val label: String) {
@@ -48,6 +50,13 @@ enum class MainDestination(val route: String, val label: String) {
     EXPLORE("explore", "Explore"),
     SAVED_BOARDS("saved_boards", "Saved Boards")
 }
+
+data class C3poQueueUiState(
+    val pendingCount: Int = 0,
+    val readyCount: Int = 0,
+    val isSyncing: Boolean = false,
+    val lastSyncedNote: String? = null
+)
 
 data class ReaderTransientState(
     val currentPage: Int = 1,
@@ -135,11 +144,14 @@ class VisualArchiveViewModel(application: Application) : AndroidViewModel(applic
         .flatMapLatest { id -> if (id == null) flowOf(emptyList()) else repository.observeEdgesForBoard(id) }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
-    private val _activeExploreMode = MutableStateFlow(VisualizationMode.INVESTIGATION_BOARD)
+    private val _activeExploreMode = MutableStateFlow(VisualizationMode.PAGE_SPACE_3D)
     val activeExploreMode: StateFlow<VisualizationMode> = _activeExploreMode.asStateFlow()
 
     private val _activeExplorePayload = MutableStateFlow<StructuredAnalysisPayload?>(null)
     val activeExplorePayload: StateFlow<StructuredAnalysisPayload?> = _activeExplorePayload.asStateFlow()
+
+    private val _activePageSnapshotBase64 = MutableStateFlow<String?>(null)
+    val activePageSnapshotBase64: StateFlow<String?> = _activePageSnapshotBase64.asStateFlow()
 
     private val _readerState = MutableStateFlow(ReaderTransientState())
     val readerState: StateFlow<ReaderTransientState> = _readerState.asStateFlow()
@@ -147,10 +159,31 @@ class VisualArchiveViewModel(application: Application) : AndroidViewModel(applic
     private val _bridgeUiState = MutableStateFlow(BridgeUiState())
     val bridgeUiState: StateFlow<BridgeUiState> = _bridgeUiState.asStateFlow()
 
+    private val _queueUiState = MutableStateFlow(C3poQueueUiState())
+    val queueUiState: StateFlow<C3poQueueUiState> = _queueUiState.asStateFlow()
+
     private val _isImportingPdf = MutableStateFlow(false)
     val isImportingPdf: StateFlow<Boolean> = _isImportingPdf.asStateFlow()
 
     private var activeAnalysisJob: Job? = null
+    private var queuePollJob: Job? = null
+
+    init {
+        startQueueWatcher()
+    }
+
+    private fun startQueueWatcher() {
+        queuePollJob?.cancel()
+        queuePollJob = viewModelScope.launch {
+            while (isActive) {
+                val cur = settings.value
+                if (!cur.useMockProvider && cur.protocol == BridgeProtocol.C3PO_QUEUE) {
+                    refreshAndSyncQueueSilent()
+                }
+                delay(8000L)
+            }
+        }
+    }
 
     private fun resolveAiProvider(currentSettings: BridgeSettings = settings.value): AiProvider {
         return if (currentSettings.useMockProvider) {
@@ -162,6 +195,9 @@ class VisualArchiveViewModel(application: Application) : AndroidViewModel(applic
 
     fun navigateTo(destination: MainDestination) {
         _currentDestination.value = destination
+        if (destination == MainDestination.EXPLORE) {
+            refreshActivePageSnapshot()
+        }
     }
 
     fun setShowSettingsSheet(show: Boolean) {
@@ -200,6 +236,7 @@ class VisualArchiveViewModel(application: Application) : AndroidViewModel(applic
             if (_activeBookId.value == book.id) {
                 _activeBookId.value = null
                 pdfRenderSession.close()
+                pdfEngine.closeDocumentCache()
             }
             repository.deleteBook(book.id)
             postMessage("Removed \"${book.title}\" from Library")
@@ -297,6 +334,20 @@ class VisualArchiveViewModel(application: Application) : AndroidViewModel(applic
         }
     }
 
+    private fun refreshActivePageSnapshot(explicitPage: Int? = null) {
+        viewModelScope.launch {
+            val book = activeBook.value ?: activeBoard.value?.let { repository.getBookById(it.bookId) }
+            val page = explicitPage
+                ?: _activeExplorePayload.value?.pageNumber
+                ?: _readerState.value.currentPage
+            if (book != null) {
+                pdfRenderSession.open(book.fileUri)
+                val snap = pdfRenderSession.renderPageAsBase64Jpeg((page - 1).coerceAtLeast(0), 680, 72)
+                _activePageSnapshotBase64.value = snap
+            }
+        }
+    }
+
     fun toggleParagraphSelection(index: Int) {
         _readerState.update { state ->
             val next = if (index in state.selectedParagraphIndices) {
@@ -335,7 +386,7 @@ class VisualArchiveViewModel(application: Application) : AndroidViewModel(applic
         }
     }
 
-    // --- AI Bridge Settings & Connection ---
+    // --- Bridge Settings & Connection ---
 
     fun saveBridgeSettings(
         endpointUrl: String,
@@ -356,7 +407,8 @@ class VisualArchiveViewModel(application: Application) : AndroidViewModel(applic
                 enableStreaming = enableStreaming,
                 useMockProvider = useMockProvider
             )
-            postMessage("Bridge settings saved securely")
+            postMessage("C-3PO bridge settings saved")
+            syncC3poQueue(silent = true)
         }
     }
 
@@ -376,6 +428,11 @@ class VisualArchiveViewModel(application: Application) : AndroidViewModel(applic
                     lastError = if (status.reachable) null else status.message
                 )
             }
+            if (status.reachable) {
+                _queueUiState.update {
+                    it.copy(pendingCount = status.pendingCount, readyCount = status.readyCount)
+                }
+            }
         }
     }
 
@@ -390,7 +447,7 @@ class VisualArchiveViewModel(application: Application) : AndroidViewModel(applic
                         it.copy(
                             isFetchingModels = false,
                             availableModels = models,
-                            lastError = if (models.isEmpty()) "Bridge returned no models." else null
+                            lastError = if (models.isEmpty()) "Bridge returned no engines." else null
                         )
                     }
                     if (models.isNotEmpty() && active.selectedModel.isBlank()) {
@@ -401,7 +458,7 @@ class VisualArchiveViewModel(application: Application) : AndroidViewModel(applic
                     _bridgeUiState.update {
                         it.copy(
                             isFetchingModels = false,
-                            lastError = err.message ?: "Failed to fetch models"
+                            lastError = err.message ?: "Failed to fetch engines"
                         )
                     }
                 }
@@ -409,7 +466,125 @@ class VisualArchiveViewModel(application: Application) : AndroidViewModel(applic
         }
     }
 
-    // --- AI Page Intelligence & Cross-Page Batch Analysis ---
+    // --- Pure C-3PO Queue Sync ---
+
+    fun syncC3poQueue(silent: Boolean = false) {
+        viewModelScope.launch {
+            if (!silent) {
+                _queueUiState.update { it.copy(isSyncing = true) }
+            }
+            val syncedCount = refreshAndSyncQueueSilent()
+            if (!silent) {
+                _queueUiState.update { it.copy(isSyncing = false) }
+                if (syncedCount > 0) {
+                    postMessage("Synced $syncedCount C-3PO result(s)! Opening 3D Page Space.")
+                } else {
+                    val p = _queueUiState.value.pendingCount
+                    postMessage(if (p > 0) "$p job(s) waiting for C-3PO." else "Queue is up to date.")
+                }
+            }
+        }
+    }
+
+    private suspend fun refreshAndSyncQueueSilent(): Int {
+        val currentSettings = settings.value
+        if (currentSettings.useMockProvider || currentSettings.protocol != BridgeProtocol.C3PO_QUEUE) {
+            return 0
+        }
+        val bridge = TermuxBridgeProvider(currentSettings)
+        val health = bridge.testConnection()
+        if (!health.reachable) return 0
+
+        _bridgeUiState.update { it.copy(healthStatus = health) }
+        _queueUiState.update {
+            it.copy(pendingCount = health.pendingCount, readyCount = health.readyCount)
+        }
+
+        if (health.readyCount <= 0) return 0
+
+        val readyJobs = bridge.fetchReadyJobs().getOrNull().orEmpty()
+        var synced = 0
+        for (job in readyJobs) {
+            val targetBook = job.bookId?.let { repository.getBookById(it) }
+                ?: books.value.firstOrNull { it.title.equals(job.bookTitle, ignoreCase = true) }
+                ?: activeBook.value
+                ?: books.value.firstOrNull()
+                ?: continue
+
+            if (job.type == "ask") {
+                val parsedAsk = SchemaValidator.parseAskBookResponse(job.resultRawJson, job.analyzedPages)
+                repository.saveQuestion(
+                    BookQuestionEntity(
+                        bookId = targetBook.id,
+                        question = job.question.ifBlank { "Question on page ${job.pageNumber}" },
+                        answer = buildString {
+                            append(parsedAsk.answer)
+                            if (parsedAsk.epistemicNote.isNotBlank()) {
+                                append("\n\n— ")
+                                append(parsedAsk.epistemicNote)
+                            }
+                        },
+                        citedPages = parsedAsk.citedPages.joinToString(","),
+                        modelUsed = "C-3PO MCP"
+                    )
+                )
+                bridge.markJobConsumed(job.id)
+                synced++
+            } else {
+                val validated = SchemaValidator.validateAnalysisJson(
+                    rawText = job.resultRawJson,
+                    expectedPageNumber = job.pageNumber,
+                    analyzedPages = job.analyzedPages.ifEmpty { listOf(job.pageNumber) }
+                ).getOrNull() ?: continue
+
+                repository.insertAnalysis(
+                    PageAnalysisEntity(
+                        bookId = targetBook.id,
+                        pageNumber = job.pageNumber,
+                        pageRangeLabel = job.selectionLabel.ifBlank { "Page ${job.pageNumber} (±1 context)" },
+                        extractedText = validated.payload.summary,
+                        analysisJson = validated.canonicalJson,
+                        modelUsed = "C-3PO MCP",
+                        providerType = "C-3PO Deep + Vision"
+                    )
+                )
+                val boardId = BoardFactory.createAndPersistBoard(
+                    repository = repository,
+                    bookId = targetBook.id,
+                    bookTitle = targetBook.title,
+                    payload = validated.payload,
+                    mode = VisualizationMode.PAGE_SPACE_3D
+                )
+                _activeBoardId.value = boardId
+                _activeExplorePayload.value = validated.payload
+                if (activeBook.value?.id == targetBook.id && _readerState.value.currentPage == job.pageNumber) {
+                    _readerState.update {
+                        it.copy(
+                            latestAnalysis = validated.payload,
+                            latestValidationWarnings = validated.warnings
+                        )
+                    }
+                }
+                refreshActivePageSnapshot(job.pageNumber)
+                bridge.markJobConsumed(job.id)
+                synced++
+            }
+        }
+
+        if (synced > 0) {
+            val after = bridge.testConnection()
+            _queueUiState.update {
+                it.copy(
+                    pendingCount = after.pendingCount,
+                    readyCount = after.readyCount,
+                    lastSyncedNote = "Synced $synced C-3PO analysis result(s)"
+                )
+            }
+        }
+        return synced
+    }
+
+    // --- AI Page Intelligence (with Prev/Current/Next 3-Page Context + Vision Snapshot) ---
 
     fun cancelActiveAnalysis() {
         activeAnalysisJob?.cancel()
@@ -427,63 +602,111 @@ class VisualArchiveViewModel(application: Application) : AndroidViewModel(applic
         val modelId = if (currentSettings.useMockProvider) {
             "mock-extractive-v1"
         } else {
-            currentSettings.selectedModel
-        }
-
-        if (!currentSettings.useMockProvider && modelId.isBlank()) {
-            _showSettingsSheet.value = true
-            postMessage("Configure your Termux bridge and select an available model first.")
-            return
+            currentSettings.selectedModel.ifBlank { "c3po-deep-vision" }
         }
 
         activeAnalysisJob?.cancel()
         activeAnalysisJob = viewModelScope.launch {
             val page = _readerState.value.currentPage
-            val extracted = _readerState.value.extractedPage
-                ?: pdfEngine.extractPageText(book, page)
+            _readerState.update {
+                it.copy(
+                    isAnalyzing = true,
+                    batchProgressLabel = "Preparing Page $page (+ prev/next context & snapshot)...",
+                    streamPreview = ""
+                )
+            }
 
+            // Always gather previous + current + next page context for deeper comprehension
+            val threePage = pdfEngine.extractThreePageContext(book, page)
             val selectedIndices = _readerState.value.selectedParagraphIndices.sorted()
             val textToAnalyze = when {
                 !customPassage.isNullOrBlank() -> customPassage.trim()
                 selectedIndices.isNotEmpty() -> selectedIndices
-                    .mapNotNull { extracted.paragraphs.getOrNull(it) }
+                    .mapNotNull { threePage.currentPage.paragraphs.getOrNull(it) }
                     .joinToString("\n\n")
-                else -> extracted.fullText
+                else -> threePage.currentPage.fullText
             }
 
-            if (textToAnalyze.isBlank()) {
-                postMessage("No extractable text found on page $page. Try entering a passage manually.")
+            // Always capture a compressed JPEG snapshot of page N (crucial for scanned/art PDFs & 3D Page Space)
+            val snapshotBase64 = pdfRenderSession.renderPageAsBase64Jpeg(
+                pageIndexZeroBased = (page - 1).coerceAtLeast(0),
+                targetWidthPx = 820,
+                quality = 74
+            )
+            _activePageSnapshotBase64.value = snapshotBase64
+
+            val contextPages = listOfNotNull(
+                threePage.prevPageNumber,
+                page,
+                threePage.nextPageNumber
+            ).distinct().sorted()
+
+            val label = when {
+                !customPassage.isNullOrBlank() -> "Passage on p. $page (±1 context)"
+                selectedIndices.isNotEmpty() -> "${selectedIndices.size} paragraph(s) p. $page (±1 context)"
+                textToAnalyze.isBlank() -> "Vision Snapshot p. $page"
+                else -> "Page $page (±1 context)"
+            }
+
+            // Pure C-3PO MCP Queue flow
+            if (!currentSettings.useMockProvider && currentSettings.protocol == BridgeProtocol.C3PO_QUEUE) {
+                val bridge = TermuxBridgeProvider(currentSettings)
+                val queueResult = bridge.submitAnalyzeQueueJob(
+                    AnalysisRequest(
+                        bookId = book.id,
+                        bookTitle = book.title,
+                        bookAuthor = book.author,
+                        pageNumber = page,
+                        analyzedPages = contextPages,
+                        selectedText = textToAnalyze,
+                        modelId = modelId,
+                        selectionLabel = label,
+                        prevPageNumber = threePage.prevPageNumber,
+                        prevPageText = threePage.prevPageText,
+                        nextPageNumber = threePage.nextPageNumber,
+                        nextPageText = threePage.nextPageText,
+                        pageImageBase64 = snapshotBase64
+                    )
+                )
+                _readerState.update { it.copy(isAnalyzing = false, batchProgressLabel = null, streamPreview = "") }
+                queueResult.fold(
+                    onSuccess = { sub ->
+                        _queueUiState.update { it.copy(pendingCount = it.pendingCount + 1) }
+                        postMessage(sub.message)
+                    },
+                    onFailure = { err ->
+                        postMessage("Queue failed: ${err.message ?: "Start C-3PO bridge in Termux"}")
+                    }
+                )
                 return@launch
             }
 
-            val label = when {
-                !customPassage.isNullOrBlank() -> "Selected passage (p. $page)"
-                selectedIndices.isNotEmpty() -> "${selectedIndices.size} paragraph(s) on p. $page"
-                else -> "Full Page $page"
-            }
-
-            _readerState.update {
-                it.copy(
-                    isAnalyzing = true,
-                    streamPreview = "Contacting ${provider.providerName}...",
-                    batchProgressLabel = null
-                )
+            // Fallback synchronous flow (Mock / Custom REST / OpenAI)
+            if (textToAnalyze.isBlank()) {
+                _readerState.update { it.copy(isAnalyzing = false, batchProgressLabel = null) }
+                postMessage("Scanned/blank page detected. Switch to C-3PO MCP Queue mode for Vision analysis.")
+                return@launch
             }
 
             val result = provider.analyzeSelection(
                 request = AnalysisRequest(
+                    bookId = book.id,
                     bookTitle = book.title,
                     bookAuthor = book.author,
                     pageNumber = page,
-                    analyzedPages = listOf(page),
+                    analyzedPages = contextPages,
                     selectedText = textToAnalyze,
                     modelId = modelId,
-                    selectionLabel = label
+                    selectionLabel = label,
+                    prevPageNumber = threePage.prevPageNumber,
+                    prevPageText = threePage.prevPageText,
+                    nextPageNumber = threePage.nextPageNumber,
+                    nextPageText = threePage.nextPageText,
+                    pageImageBase64 = snapshotBase64
                 ),
                 onStreamChunk = { chunk ->
                     _readerState.update { s ->
-                        val next = (s.streamPreview + chunk).takeLast(900)
-                        s.copy(streamPreview = next)
+                        s.copy(streamPreview = (s.streamPreview + chunk).takeLast(900))
                     }
                 }
             )
@@ -506,23 +729,24 @@ class VisualArchiveViewModel(application: Application) : AndroidViewModel(applic
                         bookId = book.id,
                         bookTitle = book.title,
                         payload = validated.payload,
-                        mode = VisualizationMode.INVESTIGATION_BOARD
+                        mode = VisualizationMode.PAGE_SPACE_3D
                     )
                     _activeBoardId.value = boardId
                     _activeExplorePayload.value = validated.payload
                     _readerState.update {
                         it.copy(
                             isAnalyzing = false,
+                            batchProgressLabel = null,
                             streamPreview = "",
                             latestAnalysis = validated.payload,
                             latestValidationWarnings = validated.warnings
                         )
                     }
-                    postMessage("Page $page analyzed & saved to Visual Archive")
+                    postMessage("Page $page analyzed — ready in 3D Page Space!")
                 },
                 onFailure = { err ->
                     _readerState.update {
-                        it.copy(isAnalyzing = false, streamPreview = "")
+                        it.copy(isAnalyzing = false, batchProgressLabel = null, streamPreview = "")
                     }
                     postMessage("Analysis failed: ${err.message ?: "Bridge error"}")
                 }
@@ -537,13 +761,7 @@ class VisualArchiveViewModel(application: Application) : AndroidViewModel(applic
         val modelId = if (currentSettings.useMockProvider) {
             "mock-extractive-v1"
         } else {
-            currentSettings.selectedModel
-        }
-
-        if (!currentSettings.useMockProvider && modelId.isBlank()) {
-            _showSettingsSheet.value = true
-            postMessage("Configure your Termux bridge and select an available model first.")
-            return
+            currentSettings.selectedModel.ifBlank { "c3po-deep-vision" }
         }
 
         val clampedStart = startPage.coerceIn(1, book.totalPages)
@@ -570,10 +788,42 @@ class VisualArchiveViewModel(application: Application) : AndroidViewModel(applic
                 extractedPages.forEach { page ->
                     if (page.fullText.isNotBlank()) {
                         appendLine("=== PAGE ${page.pageNumber} ===")
-                        appendLine(page.fullText.take(1600))
+                        appendLine(page.fullText.take(1800))
                         appendLine()
                     }
                 }
+            }
+
+            val snapshotBase64 = pdfRenderSession.renderPageAsBase64Jpeg(
+                pageIndexZeroBased = (clampedStart - 1).coerceAtLeast(0),
+                targetWidthPx = 780,
+                quality = 72
+            )
+
+            if (!currentSettings.useMockProvider && currentSettings.protocol == BridgeProtocol.C3PO_QUEUE) {
+                val bridge = TermuxBridgeProvider(currentSettings)
+                val queueRes = bridge.submitAnalyzeQueueJob(
+                    AnalysisRequest(
+                        bookId = book.id,
+                        bookTitle = book.title,
+                        bookAuthor = book.author,
+                        pageNumber = clampedStart,
+                        analyzedPages = pageList,
+                        selectedText = combined,
+                        modelId = modelId,
+                        selectionLabel = "Cross-page range pp. $clampedStart–$clampedEnd",
+                        pageImageBase64 = snapshotBase64
+                    )
+                )
+                _readerState.update { it.copy(isAnalyzing = false, batchProgressLabel = null, streamPreview = "") }
+                queueRes.fold(
+                    onSuccess = { sub ->
+                        _queueUiState.update { it.copy(pendingCount = it.pendingCount + 1) }
+                        postMessage(sub.message)
+                    },
+                    onFailure = { err -> postMessage("Queue failed: ${err.message}") }
+                )
+                return@launch
             }
 
             if (combined.isBlank()) {
@@ -582,14 +832,9 @@ class VisualArchiveViewModel(application: Application) : AndroidViewModel(applic
                 return@launch
             }
 
-            _readerState.update {
-                it.copy(
-                    batchProgressLabel = "Synthesizing cross-page intelligence (pp. $clampedStart–$clampedEnd)..."
-                )
-            }
-
             val result = provider.analyzeSelection(
                 request = AnalysisRequest(
+                    bookId = book.id,
                     bookTitle = book.title,
                     bookAuthor = book.author,
                     pageNumber = clampedStart,
@@ -623,8 +868,8 @@ class VisualArchiveViewModel(application: Application) : AndroidViewModel(applic
                         bookId = book.id,
                         bookTitle = book.title,
                         payload = validated.payload,
-                        mode = VisualizationMode.KNOWLEDGE_GRAPH,
-                        customTitle = "${book.title.take(22)} · Cross-Page pp. $clampedStart–$clampedEnd"
+                        mode = VisualizationMode.PAGE_SPACE_3D,
+                        customTitle = "${book.title.take(22)} · pp. $clampedStart–$clampedEnd"
                     )
                     _activeBoardId.value = boardId
                     _activeExplorePayload.value = validated.payload
@@ -686,39 +931,58 @@ class VisualArchiveViewModel(application: Application) : AndroidViewModel(applic
         val modelId = if (currentSettings.useMockProvider) {
             "mock-extractive-v1"
         } else {
-            currentSettings.selectedModel
-        }
-
-        if (!currentSettings.useMockProvider && modelId.isBlank()) {
-            _showSettingsSheet.value = true
-            postMessage("Configure your Termux bridge and select a model to use Ask the Book.")
-            return
+            currentSettings.selectedModel.ifBlank { "c3po-deep-vision" }
         }
 
         viewModelScope.launch {
             _readerState.update { it.copy(isAskingBook = true) }
             val currentPage = _readerState.value.currentPage
-            val currentText = (_readerState.value.extractedPage
-                ?: pdfEngine.extractPageText(book, currentPage)).fullText
+            val threePage = pdfEngine.extractThreePageContext(book, currentPage)
 
             val contexts = linkedMapOf<Int, String>()
-            if (currentText.isNotBlank()) {
-                contexts[currentPage] = currentText
-            }
-            // Also include text from recently analyzed pages of this book for cross-page Q&A
-            repository.getAnalysesForBookOnce(book.id).takeLast(5).forEach { analysis ->
+            threePage.prevPageNumber?.let { if (threePage.prevPageText.isNotBlank()) contexts[it] = threePage.prevPageText }
+            if (threePage.currentPage.fullText.isNotBlank()) contexts[currentPage] = threePage.currentPage.fullText
+            threePage.nextPageNumber?.let { if (threePage.nextPageText.isNotBlank()) contexts[it] = threePage.nextPageText }
+
+            repository.getAnalysesForBookOnce(book.id).takeLast(4).forEach { analysis ->
                 if (analysis.pageNumber !in contexts && analysis.extractedText.isNotBlank()) {
                     contexts[analysis.pageNumber] = analysis.extractedText.take(2000)
                 }
             }
 
+            if (!currentSettings.useMockProvider && currentSettings.protocol == BridgeProtocol.C3PO_QUEUE) {
+                val bridge = TermuxBridgeProvider(currentSettings)
+                val qRes = bridge.submitAskQueueJob(
+                    AskBookRequest(
+                        bookId = book.id,
+                        bookTitle = book.title,
+                        bookAuthor = book.author,
+                        question = cleanQuestion,
+                        pageContexts = contexts,
+                        modelId = modelId,
+                        pageNumber = currentPage
+                    )
+                )
+                _readerState.update { it.copy(isAskingBook = false) }
+                qRes.fold(
+                    onSuccess = { sub ->
+                        _queueUiState.update { it.copy(pendingCount = it.pendingCount + 1) }
+                        postMessage(sub.message)
+                    },
+                    onFailure = { err -> postMessage("Ask queue failed: ${err.message}") }
+                )
+                return@launch
+            }
+
             val result = provider.askBook(
                 AskBookRequest(
+                    bookId = book.id,
                     bookTitle = book.title,
                     bookAuthor = book.author,
                     question = cleanQuestion,
                     pageContexts = contexts,
-                    modelId = modelId
+                    modelId = modelId,
+                    pageNumber = currentPage
                 )
             )
 
@@ -754,6 +1018,7 @@ class VisualArchiveViewModel(application: Application) : AndroidViewModel(applic
         val resolved = payload ?: _readerState.value.latestAnalysis ?: _activeExplorePayload.value
         if (resolved != null) {
             _activeExplorePayload.value = resolved
+            refreshActivePageSnapshot(resolved.pageNumber)
         }
         _activeExploreMode.value = mode
         _currentDestination.value = MainDestination.EXPLORE
@@ -761,6 +1026,9 @@ class VisualArchiveViewModel(application: Application) : AndroidViewModel(applic
 
     fun selectExploreMode(mode: VisualizationMode) {
         _activeExploreMode.value = mode
+        if (mode == VisualizationMode.PAGE_SPACE_3D) {
+            refreshActivePageSnapshot()
+        }
     }
 
     fun openSavedBoard(board: VisualBoardEntity) {
@@ -768,9 +1036,10 @@ class VisualArchiveViewModel(application: Application) : AndroidViewModel(applic
         _activeBookId.value = board.bookId
         SchemaValidator.parseStoredPayload(board.boardJson)?.let {
             _activeExplorePayload.value = it
+            refreshActivePageSnapshot(it.pageNumber)
         }
         val mode = VisualizationMode.fromWire(board.visualizationType)
-            ?: VisualizationMode.INVESTIGATION_BOARD
+            ?: VisualizationMode.PAGE_SPACE_3D
         _activeExploreMode.value = mode
         _currentDestination.value = MainDestination.EXPLORE
     }
@@ -884,6 +1153,10 @@ class VisualArchiveViewModel(application: Application) : AndroidViewModel(applic
 
     override fun onCleared() {
         super.onCleared()
-        viewModelScope.launch { pdfRenderSession.close() }
+        queuePollJob?.cancel()
+        viewModelScope.launch {
+            pdfRenderSession.close()
+            pdfEngine.closeDocumentCache()
+        }
     }
 }

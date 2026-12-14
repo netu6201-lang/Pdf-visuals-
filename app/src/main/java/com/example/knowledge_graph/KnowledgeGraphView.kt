@@ -202,11 +202,11 @@ private fun CytoscapeWebView(
                     },
                     "VisualArchiveGraph"
                 )
-                loadDataWithBaseURL("https://unpkg.com", html, "text/html", "UTF-8", null)
+                loadDataWithBaseURL("https://localhost", html, "text/html", "UTF-8", null)
             }
         },
         update = { webView ->
-            webView.loadDataWithBaseURL("https://unpkg.com", html, "text/html", "UTF-8", null)
+            webView.loadDataWithBaseURL("https://localhost", html, "text/html", "UTF-8", null)
         },
         modifier = Modifier.fillMaxSize()
     )
@@ -260,7 +260,6 @@ private fun buildCytoscapeHtml(
 </head>
 <body>
   <div id="cy"></div>
-  <script src="https://unpkg.com/cytoscape@3.30.2/dist/cytoscape.min.js"></script>
   <script>
     const elements = $elementsJson;
     function renderOfflineSvg() {

@@ -80,8 +80,10 @@ fun VisualArchiveApp(
     val activeBoardEdges by viewModel.activeBoardEdges.collectAsStateWithLifecycle()
     val activeExploreMode by viewModel.activeExploreMode.collectAsStateWithLifecycle()
     val activeExplorePayload by viewModel.activeExplorePayload.collectAsStateWithLifecycle()
+    val activePageSnapshot by viewModel.activePageSnapshotBase64.collectAsStateWithLifecycle()
     val readerState by viewModel.readerState.collectAsStateWithLifecycle()
     val bridgeUiState by viewModel.bridgeUiState.collectAsStateWithLifecycle()
+    val queueUiState by viewModel.queueUiState.collectAsStateWithLifecycle()
     val isImportingPdf by viewModel.isImportingPdf.collectAsStateWithLifecycle()
 
     val snackbarHostState = remember { SnackbarHostState() }
@@ -93,7 +95,6 @@ fun VisualArchiveApp(
         }
     }
 
-    // Storage Access Framework PDF importer (zero broad storage permissions required)
     val pdfPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri ->
@@ -106,7 +107,6 @@ fun VisualArchiveApp(
         pdfPickerLauncher.launch(arrayOf("application/pdf"))
     }
 
-    // Back press returns to Library from secondary sections
     BackHandler(enabled = currentDest != MainDestination.LIBRARY) {
         viewModel.navigateTo(MainDestination.LIBRARY)
     }
@@ -187,6 +187,7 @@ fun VisualArchiveApp(
                             MainDestination.READER -> ReaderScreen(
                                 book = activeBook,
                                 readerState = readerState,
+                                queueUiState = queueUiState,
                                 bookmarks = activeBookmarks,
                                 questions = activeQuestions,
                                 renderSession = viewModel.pdfRenderSession,
@@ -198,6 +199,7 @@ fun VisualArchiveApp(
                                 onAnalyzeSelection = viewModel::analyzeCurrentPageOrSelection,
                                 onAnalyzeCrossPageRange = viewModel::analyzeCrossPageRange,
                                 onCancelAnalysis = viewModel::cancelActiveAnalysis,
+                                onSyncC3poQueue = { viewModel.syncC3poQueue(silent = false) },
                                 onOpenBookWideSynthesis = viewModel::openBookWideSynthesis,
                                 onAddBookmark = viewModel::addOrUpdateBookmark,
                                 onDeleteBookmark = viewModel::deleteBookmark,
@@ -209,6 +211,8 @@ fun VisualArchiveApp(
                             MainDestination.EXPLORE -> ExploreScreen(
                                 activeMode = activeExploreMode,
                                 payload = activeExplorePayload,
+                                bookTitle = activeBook?.title ?: activeBoard?.title.orEmpty(),
+                                pageSnapshotBase64 = activePageSnapshot,
                                 activeBoard = activeBoard,
                                 boardNodes = activeBoardNodes,
                                 boardEdges = activeBoardEdges,

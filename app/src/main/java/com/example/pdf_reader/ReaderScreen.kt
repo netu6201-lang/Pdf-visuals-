@@ -85,7 +85,10 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.ai_provider.StructuredAnalysisPayload
 import com.example.ai_provider.VisualizationMode
+import com.example.app.C3poQueueUiState
 import com.example.app.ReaderTransientState
+import androidx.compose.material.icons.filled.Sync
+import androidx.compose.material.icons.filled.ViewInAr
 import com.example.local_database.BookEntity
 import com.example.local_database.BookQuestionEntity
 import com.example.local_database.BookmarkEntity
@@ -97,6 +100,7 @@ import com.example.ui.SourcePageChip
 fun ReaderScreen(
     book: BookEntity?,
     readerState: ReaderTransientState,
+    queueUiState: C3poQueueUiState,
     bookmarks: List<BookmarkEntity>,
     questions: List<BookQuestionEntity>,
     renderSession: PdfRenderSession,
@@ -108,6 +112,7 @@ fun ReaderScreen(
     onAnalyzeSelection: (String?) -> Unit,
     onAnalyzeCrossPageRange: (Int, Int) -> Unit,
     onCancelAnalysis: () -> Unit,
+    onSyncC3poQueue: () -> Unit,
     onOpenBookWideSynthesis: () -> Unit,
     onAddBookmark: (Int, String) -> Unit,
     onDeleteBookmark: (Long) -> Unit,
@@ -266,6 +271,60 @@ fun ReaderScreen(
             }
         }
 
+        // C-3PO MCP Queue Status Bar (shows pending/ready jobs + 1-tap Sync & 3D Space)
+        AnimatedVisibility(visible = queueUiState.pendingCount > 0 || queueUiState.readyCount > 0 || readerState.latestAnalysis != null) {
+            Surface(
+                color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    val statusText = when {
+                        queueUiState.readyCount > 0 -> "C-3PO Ready: ${queueUiState.readyCount} · Pending: ${queueUiState.pendingCount}"
+                        queueUiState.pendingCount > 0 -> "C-3PO Queue: ${queueUiState.pendingCount} pending (±1 ctx)"
+                        else -> "Page ${readerState.currentPage} analyzed"
+                    }
+                    Text(
+                        text = statusText,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.primary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                        if (queueUiState.pendingCount > 0 || queueUiState.readyCount > 0) {
+                            TextButton(
+                                onClick = onSyncC3poQueue,
+                                enabled = !queueUiState.isSyncing,
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                            ) {
+                                Icon(Icons.Filled.Sync, contentDescription = null, modifier = Modifier.size(15.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text(if (queueUiState.isSyncing) "Syncing…" else "Sync")
+                            }
+                        }
+                        if (readerState.latestAnalysis != null) {
+                            TextButton(
+                                onClick = { onOpenVisualization(VisualizationMode.PAGE_SPACE_3D, readerState.latestAnalysis) },
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                            ) {
+                                Icon(Icons.Filled.ViewInAr, contentDescription = null, modifier = Modifier.size(15.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("3D Space")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         // Streaming / Batch Analysis Progress Bar
         AnimatedVisibility(visible = readerState.isAnalyzing) {
             Surface(
@@ -282,7 +341,7 @@ fun ReaderScreen(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(
-                            text = readerState.batchProgressLabel ?: "Investigating with Termux AI…",
+                            text = readerState.batchProgressLabel ?: "Preparing C-3PO context…",
                             style = MaterialTheme.typography.labelLarge,
                             color = MaterialTheme.colorScheme.onPrimaryContainer
                         )
@@ -312,19 +371,6 @@ fun ReaderScreen(
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth()
-                .pointerInput(Unit) {
-                    detectTransformGestures { _, pan, zoom, _ ->
-                        val nextScale = (readerState.zoomScale * zoom).coerceIn(1f, 3f)
-                        if (nextScale != readerState.zoomScale) {
-                            onZoomChange(nextScale)
-                        }
-                        if (nextScale > 1.05f) {
-                            panOffsetX = (panOffsetX + pan.x).coerceIn(-480f, 480f)
-                        } else {
-                            panOffsetX = 0f
-                        }
-                    }
-                }
         ) {
             if (readerState.readerError != null) {
                 Box(
@@ -394,7 +440,7 @@ fun ReaderScreen(
                 ) {
                     Icon(Icons.Filled.AutoAwesome, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(6.dp))
-                    Text("Analyze p.${readerState.currentPage}", maxLines = 1)
+                    Text("C-3PO p.${readerState.currentPage} (±1)", maxLines = 1)
                 }
 
                 IconButton(
@@ -1026,9 +1072,9 @@ private fun PdfPageTile(
     zoomScale: Float,
     panOffsetX: Float
 ) {
-    val bitmap by produceState<Bitmap?>(initialValue = null, pageIndexZeroBased, zoomScale) {
-        val targetWidth = (1080 * zoomScale.coerceIn(1f, 2f)).toInt()
-        value = renderSession.renderPage(pageIndexZeroBased, targetWidth)
+    val widthBucket = if (zoomScale > 1.35f) 1480 else 1020
+    val bitmap by produceState<Bitmap?>(initialValue = null, pageIndexZeroBased, widthBucket) {
+        value = renderSession.renderPage(pageIndexZeroBased, widthBucket)
     }
 
     Surface(

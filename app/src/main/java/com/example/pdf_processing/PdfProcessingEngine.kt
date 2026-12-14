@@ -18,6 +18,8 @@ import com.tom_roush.pdfbox.android.PDFBoxResourceLoader
 import com.tom_roush.pdfbox.pdmodel.PDDocument
 import com.tom_roush.pdfbox.text.PDFTextStripper
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileOutputStream
@@ -29,6 +31,14 @@ data class ExtractedPageContent(
     val paragraphs: List<String>
 )
 
+data class ThreePageContext(
+    val prevPageNumber: Int?,
+    val prevPageText: String,
+    val currentPage: ExtractedPageContent,
+    val nextPageNumber: Int?,
+    val nextPageText: String
+)
+
 class PdfProcessingEngine(
     private val context: Context,
     private val repository: ArchiveRepository
@@ -37,6 +47,11 @@ class PdfProcessingEngine(
     private val stringListAdapter = moshi.adapter<List<String>>(
         Types.newParameterizedType(List::class.java, String::class.java)
     )
+
+    // Cached open PDDocument per active book URI so page turns never reload the entire PDF
+    private val docMutex = Mutex()
+    private var cachedUri: String? = null
+    private var cachedDocument: PDDocument? = null
 
     companion object {
         private val pdfBoxInitialized = AtomicBoolean(false)
@@ -73,9 +88,37 @@ class PdfProcessingEngine(
         }
     }
 
+    private fun getOrOpenDocumentLocked(uriString: String): PDDocument? {
+        if (cachedUri == uriString && cachedDocument != null) {
+            return cachedDocument
+        }
+        runCatching { cachedDocument?.close() }
+        cachedDocument = null
+        cachedUri = null
+        ensurePdfBoxInitialized()
+        val uri = Uri.parse(uriString)
+        val doc = runCatching {
+            context.contentResolver.openInputStream(uri)?.use { stream ->
+                PDDocument.load(stream)
+            }
+        }.getOrNull()
+        if (doc != null) {
+            cachedUri = uriString
+            cachedDocument = doc
+        }
+        return doc
+    }
+
+    suspend fun closeDocumentCache() = withContext(Dispatchers.IO) {
+        docMutex.withLock {
+            runCatching { cachedDocument?.close() }
+            cachedDocument = null
+            cachedUri = null
+        }
+    }
+
     /**
      * Imports a user-selected PDF URI via Storage Access Framework without copying the full PDF.
-     * Preserves original file references, extracts metadata via PDFBox, and renders a cover thumbnail.
      */
     suspend fun importPdfFromUri(uri: Uri): Result<BookEntity> = withContext(Dispatchers.IO) {
         runCatching {
@@ -104,7 +147,6 @@ class PdfProcessingEngine(
             var author = "Unknown Author"
             var totalPages = 0
 
-            // Extract metadata via PDFBox
             context.contentResolver.openInputStream(uri)?.use { stream ->
                 PDDocument.load(stream).use { doc ->
                     totalPages = doc.numberOfPages
@@ -120,7 +162,6 @@ class PdfProcessingEngine(
                 }
             }
 
-            // Fallback page count & cover thumbnail via native PdfRenderer
             var thumbnailPath: String? = null
             context.contentResolver.openFileDescriptor(uri, "r")?.use { pfd ->
                 PdfRenderer(pfd).use { renderer ->
@@ -152,7 +193,7 @@ class PdfProcessingEngine(
     }
 
     /**
-     * Extracts full text and segmented paragraphs for a 1-indexed PDF page, using Room cache first.
+     * Extracts full text and segmented paragraphs for a 1-indexed PDF page, using Room cache + cached PDDocument.
      */
     suspend fun extractPageText(book: BookEntity, pageNumber: Int): ExtractedPageContent =
         withContext(Dispatchers.IO) {
@@ -168,21 +209,18 @@ class PdfProcessingEngine(
                 )
             }
 
-            ensurePdfBoxInitialized()
-            val uri = Uri.parse(book.fileUri)
-            val rawText = runCatching {
-                context.contentResolver.openInputStream(uri)?.use { inputStream ->
-                    PDDocument.load(inputStream).use { document ->
-                        val clamped = pageNumber.coerceIn(1, document.numberOfPages.coerceAtLeast(1))
-                        val stripper = PDFTextStripper().apply {
-                            startPage = clamped
-                            endPage = clamped
-                            sortByPosition = true
-                        }
-                        stripper.getText(document).trim()
+            val rawText = docMutex.withLock {
+                runCatching {
+                    val doc = getOrOpenDocumentLocked(book.fileUri) ?: return@runCatching ""
+                    val clamped = pageNumber.coerceIn(1, doc.numberOfPages.coerceAtLeast(1))
+                    val stripper = PDFTextStripper().apply {
+                        startPage = clamped
+                        endPage = clamped
+                        sortByPosition = true
                     }
-                }.orEmpty()
-            }.getOrDefault("")
+                    stripper.getText(doc).trim()
+                }.getOrDefault("")
+            }
 
             val paragraphs = segmentParagraphs(rawText)
             val paragraphsJson = stringListAdapter.toJson(paragraphs)
@@ -202,6 +240,28 @@ class PdfProcessingEngine(
         }
 
     /**
+     * Extracts a 3-page reading context window: previous page (N-1), primary page (N), and next page (N+1).
+     */
+    suspend fun extractThreePageContext(book: BookEntity, pageNumber: Int): ThreePageContext =
+        withContext(Dispatchers.IO) {
+            val clamped = pageNumber.coerceIn(1, book.totalPages.coerceAtLeast(1))
+            val prevNum = if (clamped > 1) clamped - 1 else null
+            val nextNum = if (clamped < book.totalPages) clamped + 1 else null
+
+            val current = extractPageText(book, clamped)
+            val prevText = if (prevNum != null) extractPageText(book, prevNum).fullText.take(3000) else ""
+            val nextText = if (nextNum != null) extractPageText(book, nextNum).fullText.take(3000) else ""
+
+            ThreePageContext(
+                prevPageNumber = prevNum,
+                prevPageText = prevText,
+                currentPage = current,
+                nextPageNumber = nextNum,
+                nextPageText = nextText
+            )
+        }
+
+    /**
      * Extracts text for an explicitly user-approved page range (1-indexed inclusive).
      */
     suspend fun extractPageRange(
@@ -215,7 +275,6 @@ class PdfProcessingEngine(
         val total = clampedEnd - clampedStart + 1
         val results = mutableListOf<ExtractedPageContent>()
 
-        // Load already cached pages first
         val cachedMap = repository.getCachedPageRange(book.id, clampedStart, clampedEnd)
             .associateBy { it.pageNumber }
 
@@ -223,28 +282,25 @@ class PdfProcessingEngine(
         val newlyExtracted = mutableMapOf<Int, ExtractedPageContent>()
 
         if (missingPages.isNotEmpty()) {
-            ensurePdfBoxInitialized()
-            val uri = Uri.parse(book.fileUri)
-            runCatching {
-                context.contentResolver.openInputStream(uri)?.use { stream ->
-                    PDDocument.load(stream).use { doc ->
-                        val stripper = PDFTextStripper().apply { sortByPosition = true }
-                        missingPages.forEachIndexed { idx, page ->
-                            stripper.startPage = page
-                            stripper.endPage = page
-                            val text = runCatching { stripper.getText(doc).trim() }.getOrDefault("")
-                            val paragraphs = segmentParagraphs(text)
-                            repository.cachePageText(
-                                PageTextCacheEntity(
-                                    bookId = book.id,
-                                    pageNumber = page,
-                                    extractedText = text,
-                                    paragraphsJson = stringListAdapter.toJson(paragraphs)
-                                )
+            docMutex.withLock {
+                runCatching {
+                    val doc = getOrOpenDocumentLocked(book.fileUri) ?: return@runCatching
+                    val stripper = PDFTextStripper().apply { sortByPosition = true }
+                    missingPages.forEachIndexed { idx, page ->
+                        stripper.startPage = page
+                        stripper.endPage = page
+                        val text = runCatching { stripper.getText(doc).trim() }.getOrDefault("")
+                        val paragraphs = segmentParagraphs(text)
+                        repository.cachePageText(
+                            PageTextCacheEntity(
+                                bookId = book.id,
+                                pageNumber = page,
+                                extractedText = text,
+                                paragraphsJson = stringListAdapter.toJson(paragraphs)
                             )
-                            newlyExtracted[page] = ExtractedPageContent(page, text, paragraphs)
-                            onPageProgress(idx + 1, total)
-                        }
+                        )
+                        newlyExtracted[page] = ExtractedPageContent(page, text, paragraphs)
+                        onPageProgress(idx + 1, total)
                     }
                 }
             }
